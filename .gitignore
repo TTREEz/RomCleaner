@@ -1,0 +1,5 @@
+# Track only the program. ROMs, DATs, clean sets, reports, ratings,
+# igir.exe, settings and the portable zip stay out.
+/*
+!/.gitignore
+!/Clean-Roms.bat
