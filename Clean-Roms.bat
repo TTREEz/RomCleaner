@@ -2814,7 +2814,7 @@ EVERYDAY USE
      every known game). Disc consoles (PS1, PS2, GameCube...) download by
      themselves; cartridge consoles open a No-Intro page where you click
      Prepare (or Request), then Download!! - the rest is automatic.
-  2. Pick the console. Its menu shows "Games:" - the range you chose last
+  2. Press C and pick the console. Its menu shows "Games:" - the range you chose last
      time (regions, unlicensed, aftermarket, top N most popular). You set it
      on the settings screen of any action below; it is saved per console, so
      every action uses the same games without retyping.
@@ -2839,6 +2839,7 @@ EVERYDAY USE
   and a clean warns you if it may not fit on the drive.
 
 OTHER MENU OPTIONS
+  C) Consoles         the consoles that are ready (have a DAT)
   S) Setup            run setup again
   U) Update igir      get the newest igir from the internet
   P) Make portable zip  rebuild RomCleaner-portable.zip from this copy
@@ -3045,7 +3046,7 @@ function Start-Menu {
         Read-Host 'Press Enter to continue' | Out-Null
     }
     while ($true) {
-        # ---------------------------------------------- 1. pick a console
+        # ---------------------------------------------- main menu
         Show-Header
         # The list comes from _dats: only consoles that have a DAT file show up here.
         $datsRoot = Join-Path $Root '_dats'
@@ -3057,19 +3058,9 @@ function Start-Menu {
         }
         $consoles = @($datFolders | Where-Object { Test-DatReady $_ })
 
-        Write-Host 'Which console?'
+        Write-Host 'What do you want to do?'
         Write-Host ''
-        if ($consoles.Count -eq 0) {
-            Write-Host '  (none yet - press G to get DATs for your consoles)'
-        }
-        for ($i = 0; $i -lt $consoles.Count; $i++) {
-            $note = ''
-            if (-not (Test-Path -LiteralPath (Join-Path $Root $consoles[$i]))) {
-                $note = '   [no raw download folder yet]'
-            }
-            Write-Host ('  {0}) {1}{2}' -f ($i + 1), $consoles[$i], $note)
-        }
-        Write-Host ''
+        Write-Host "  C) Consoles that are ready ($($consoles.Count))"
         Write-Host '  G) Get or update a DAT'
         Write-Host '  D) Consoles that are not ready (troubleshooting)'
         Write-Host '  S) Setup (EmuDeck roms folder, console folders)'
@@ -3077,7 +3068,7 @@ function Start-Menu {
         Write-Host '  P) Make portable zip (copy this program to another device)'
         Write-Host '  Q) Quit'
         Write-Host ''
-        $pick = (Read-Host 'Pick a number').Trim()
+        $pick = (Read-Host 'Pick a letter').Trim()
         if ($pick -match '^[Qq]$') { return }
 
         if ($pick -match '^[SsUuPp]$') {
@@ -3177,13 +3168,36 @@ function Start-Menu {
             continue
         }
 
+        if ($pick -match '^[Cc]$') { Start-ConsolePicker $consoles }
+    }
+}
+
+# The ready consoles (C on the main menu). Comes back here after a console's menu.
+function Start-ConsolePicker {
+    param([string[]]$Consoles)
+    while ($true) {
+        Show-Header
+        Write-Host 'Which console?'
+        Write-Host ''
+        if ($Consoles.Count -eq 0) {
+            Write-Host '  (none yet - press G on the main menu to get DATs for your consoles)'
+        }
+        for ($i = 0; $i -lt $Consoles.Count; $i++) {
+            $note = ''
+            if (-not (Test-Path -LiteralPath (Join-Path $Root $Consoles[$i]))) {
+                $note = '   [no raw download folder yet]'
+            }
+            Write-Host ('  {0}) {1}{2}' -f ($i + 1), $Consoles[$i], $note)
+        }
+        Write-Host ''
+        Write-Host '  B) Back'
+        Write-Host ''
+        $pick = (Read-Host 'Pick a number').Trim()
+        if ($pick -match '^[Bb]$' -or $pick -eq '') { return }
         $n = 0
         if (-not [int]::TryParse($pick, [ref]$n)) { continue }
-        if ($n -lt 1 -or $n -gt $consoles.Count) { continue }
-        $chosen = $consoles[$n - 1]
-
-        # ---------------------------------------------- 2. that console's own menu
-        Start-ConsoleMenu $chosen
+        if ($n -lt 1 -or $n -gt $Consoles.Count) { continue }
+        Start-ConsoleMenu $Consoles[$n - 1]
     }
 }
 
