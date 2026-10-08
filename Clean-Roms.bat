@@ -76,8 +76,8 @@ exit /b
 
 .PARAMETER Send
   Move this console's clean set (_clean\<console>) into EmuDeck's roms folder.
-  Games already there (same name, any format) are skipped; nothing there is
-  overwritten or deleted. Example: Clean-Roms.bat -Console gba -Send
+  Games already there (same name in any format, or the same content under
+  another name) are skipped; nothing there is overwritten or deleted. Example: Clean-Roms.bat -Console gba -Send
 
 .PARAMETER Compress
   Shrink this console's disc games, like EmuDeck's Compression Tool: CHD for
@@ -85,6 +85,17 @@ exit /b
   Works on the clean set, or on EmuDeck's folder if the clean set has none.
   Each original is deleted once its compressed copy is made. Asks first.
   Example: Clean-Roms.bat -Console psx -Compress
+
+.PARAMETER CheckRoms
+  Report on EmuDeck's roms\<console> folder: download folders inside it, zipped
+  disc games, the same game twice (by name or content), several versions of one
+  game, and files not in the DAT. .cia files and hacks are left alone. Changes
+  nothing, except that it offers to move download folders into <Root>\<console>.
+  Example: Clean-Roms.bat -Console nds -CheckRoms
+
+.PARAMETER Doctor
+  Health check: igir, compression tools, qBittorrent's Web UI, EmuDeck's
+  folders, free space and how old each DAT is. Changes nothing.
 
 .PARAMETER ClearLeftovers
   After the clean set is in EmuDeck: permanently delete this console's raw
@@ -164,6 +175,8 @@ param(
 
     [switch]$Send,
     [switch]$Compress,
+    [switch]$CheckRoms,
+    [switch]$Doctor,
     [switch]$ClearLeftovers,
     [string]$RomsDir,
 
@@ -594,6 +607,14 @@ function Get-SimpleName {
     param([string]$Name, [switch]$Title)
     if ($Title) { $Name = $Name -replace '\s*\(.*$', '' }
     return ($Name -replace '[^A-Za-z0-9]', '').ToLower()
+}
+
+# The bare title of a download-style name, for files the DAT doesn't know:
+# "3588 - Rhythm Heaven (US)(XenoPhobia)" and "Rhythm Heaven (USA)" both give
+# "rhythmheaven". (Scene releases are often trimmed, so their content differs too.)
+function Get-LooseTitle {
+    param([string]$Name)
+    return (Get-SimpleName (($Name -replace '^\d{3,5}\s*-\s*', '') -replace '\s*[\(\[].*$', ''))
 }
 
 # A console name must be a plain folder name (gba, psx...). Anything else
@@ -1525,7 +1546,7 @@ function Invoke-GetDat {
 # The fingerprints (CRCs) of the ROMs inside a zip, read from the zip's own
 # index at the end of the file. Nothing is unzipped.
 function Get-ZipCrcs {
-    param([string]$Path)
+    param([string]$Path, [switch]$WithSize)   # -WithSize: "size:crc" (to tell same-CRC files apart)
     $crcs = @()
     $fs = [System.IO.File]::OpenRead($Path)
     try {
@@ -1547,7 +1568,7 @@ function Get-ZipCrcs {
         while ($p + 46 -le $cdSize -and [BitConverter]::ToUInt32($cd, $p) -eq 0x02014b50) {
             $crc  = [BitConverter]::ToUInt32($cd, $p + 16)
             $size = [BitConverter]::ToUInt32($cd, $p + 24)
-            if ($size -gt 0) { $crcs += $crc.ToString('x8') }
+            if ($size -gt 0) { $crcs += $(if ($WithSize) { "${size}:" + $crc.ToString('x8') } else { $crc.ToString('x8') }) }
             $p += 46 + [BitConverter]::ToUInt16($cd, $p + 28) + [BitConverter]::ToUInt16($cd, $p + 30) + [BitConverter]::ToUInt16($cd, $p + 32)
         }
     }
@@ -2125,10 +2146,506 @@ function Invoke-Compress {
 }
 
 # =====================================================================
+# Same game under another name: compare by content (size + CRC32)
+# =====================================================================
+if (-not ('RomCleanerCrc' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System.IO;
+public static class RomCleanerCrc {
+    static readonly uint[] T = MakeTable();
+    static uint[] MakeTable() {
+        var t = new uint[256];
+        for (uint i = 0; i < 256; i++) {
+            uint c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }
+    public static string OfFile(string path) {
+        uint c = 0xFFFFFFFFu;
+        var buf = new byte[1 << 20];
+        int n;
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16)) {
+            while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                for (int i = 0; i < n; i++) c = T[(c ^ buf[i]) & 0xFF] ^ (c >> 8);
+        }
+        return (c ^ 0xFFFFFFFFu).ToString("x8");
+    }
+}
+"@
+}
+
+$script:CrcCache = @{}
+function Get-FileCrc {
+    param([System.IO.FileInfo]$File)
+    $key = '{0}|{1}|{2}' -f $File.FullName, $File.Length, $File.LastWriteTimeUtc.Ticks
+    if (-not $script:CrcCache.ContainsKey($key)) { $script:CrcCache[$key] = [RomCleanerCrc]::OfFile($File.FullName) }
+    return $script:CrcCache[$key]
+}
+
+# What is in a folder, by content, as "size:crc": zips from the CRCs in their own
+# index (free); other files by size first, and their CRC only once some file of the
+# same size turns up (reading big discs is slow, and equal sizes are rare).
+function New-ContentIndex {
+    param([System.IO.FileInfo[]]$Files)
+    $ix = @{ Keys = @{}; Sizes = @{}; Loose = @{} }
+    foreach ($f in $Files) {
+        if ($f.Extension -ieq '.zip') {
+            try { foreach ($k in (Get-ZipCrcs $f.FullName -WithSize)) { $ix.Keys[$k] = $f.Name; $ix.Sizes[[long]($k -split ':')[0]] = $true } } catch { }
+        }
+        elseif ($f.Length -gt 0) {
+            if (-not $ix.Loose.ContainsKey($f.Length)) { $ix.Loose[$f.Length] = New-Object System.Collections.ArrayList }
+            $null = $ix.Loose[$f.Length].Add($f)
+            $ix.Sizes[$f.Length] = $true
+        }
+    }
+    return $ix
+}
+
+# The name of the file in the index with the same game data as $File (for a zip:
+# its biggest file), or $null.
+function Find-SameContent {
+    param($Index, [System.IO.FileInfo]$File)
+    if ($File.Extension -ieq '.zip') {
+        $keys = @(try { Get-ZipCrcs $File.FullName -WithSize } catch { })
+        if ($keys.Count -eq 0) { return $null }
+        $main = $keys | Sort-Object { [long]($_ -split ':')[0] } -Descending | Select-Object -First 1
+    }
+    else {
+        if ($File.Length -eq 0 -or -not $Index.Sizes.ContainsKey($File.Length)) { return $null }
+        $main = "$($File.Length):$(Get-FileCrc $File)"
+    }
+    if ($Index.Keys.ContainsKey($main)) { return $Index.Keys[$main] }
+    $size = [long]($main -split ':')[0]
+    if ($Index.Loose.ContainsKey($size)) {
+        foreach ($g in $Index.Loose[$size]) { $Index.Keys["$($g.Length):$(Get-FileCrc $g)"] = $g.Name }
+        $Index.Loose.Remove($size)
+        if ($Index.Keys.ContainsKey($main)) { return $Index.Keys[$main] }
+    }
+    return $null
+}
+
+# Which of these clean files EmuDeck's folder already has: the same name (any
+# format), or the same content under another name ("3588 - Rhythm Heaven
+# (US)(XenoPhobia).nds"). Returns full path -> why. A .cue/.gdi counts as there
+# when all its tracks are; a .m3u when a disc it lists will not be there by that
+# name (Send makes a fresh playlist in EmuDeck's folder instead).
+function Get-AlreadyThere {
+    param([System.IO.FileInfo[]]$Files, [string]$To, [string]$Dat)
+    $have = @{}
+    $inTo = @()
+    if (Test-Path -LiteralPath $To) { $inTo = @(Get-ChildItem -LiteralPath $To -Recurse -File) }
+    $byName = @{}
+    foreach ($f in $inTo) { $byName[$f.BaseName] = $f.Name }
+    # Files there that the DAT doesn't know by name (download-style names, often
+    # trimmed): matched by bare title, so the official copy isn't sent next to them.
+    # Files with official names are not, so a newer revision still goes in.
+    $byTitle = @{}
+    if ($Dat -and (Test-Path -LiteralPath $Dat)) {
+        $dix = Get-DatIndex $Dat
+        $skipExt = '.txt', '.torrent', '.m3u', '.cia', '.nfo', '.jpg', '.png'
+        foreach ($f in $inTo) {
+            if ($dix.Names.ContainsKey($f.BaseName) -or $skipExt -contains $f.Extension.ToLowerInvariant()) { continue }
+            $lt = Get-LooseTitle $f.BaseName
+            if ($lt) { $byTitle[$lt] = $f.Name }
+        }
+    }
+    $index = $null
+    foreach ($f in $Files) {
+        if ($byName.ContainsKey($f.BaseName)) { $have[$f.FullName] = "already there as $($byName[$f.BaseName])"; continue }
+        if ($f.Extension -in '.cue', '.gdi', '.m3u') { continue }   # decided below
+        if (-not $index) { $index = New-ContentIndex $inTo }
+        $same = Find-SameContent $index $f
+        if ($same) { $have[$f.FullName] = "same game already there as $same"; continue }
+        $lt = Get-LooseTitle $f.BaseName
+        if ($lt -and $byTitle.ContainsKey($lt)) { $have[$f.FullName] = "probably already there as $($byTitle[$lt]) (download-style name)" }
+    }
+    foreach ($f in @($Files | Where-Object { $_.Extension -in '.cue', '.gdi' -and -not $have.ContainsKey($_.FullName) })) {
+        $parts = @(Get-DiscParts $f)
+        if ($parts.Count -gt 0 -and @($parts | Where-Object { -not $have.ContainsKey($_) }).Count -eq 0) { $have[$f.FullName] = 'its tracks are already there' }
+    }
+    foreach ($f in @($Files | Where-Object { $_.Extension -ieq '.m3u' -and -not $have.ContainsKey($_.FullName) })) {
+        $lines = @(Get-Content -LiteralPath $f.FullName | Where-Object { $_.Trim() -ne '' -and -not $_.StartsWith('#') })
+        foreach ($l in $lines) {
+            $disc = Join-Path $f.DirectoryName $l.Trim()
+            $sent = (Test-Path -LiteralPath $disc) -and -not $have.ContainsKey($disc)
+            if (-not $sent -and -not (Test-Path -LiteralPath (Join-Path $To $l.Trim()))) { $have[$f.FullName] = 'lists discs EmuDeck has under other names (a fresh playlist is made there)'; break }
+        }
+    }
+    return $have
+}
+
+# =====================================================================
+# Check EmuDeck's folder: a report (changes nothing unless you say yes)
+# =====================================================================
+# A DAT as lookups: every ROM's "size:crc" -> game, and every game / ROM name -> game.
+$script:DatIndexCache = @{}
+function Get-DatIndex {
+    param([string]$Dat)
+    if ($script:DatIndexCache.ContainsKey($Dat)) { return $script:DatIndexCache[$Dat] }
+    $ix = @{ Keys = @{}; Names = @{} }
+    $text = [System.IO.File]::ReadAllText($Dat)
+    foreach ($g in [regex]::Matches($text, '<game\s[^>]*?\bname="([^"]*)"[^>]*>(.*?)</game>', 'Singleline')) {
+        $game = [System.Net.WebUtility]::HtmlDecode($g.Groups[1].Value)
+        $ix.Names[$game] = $game
+        foreach ($r in [regex]::Matches($g.Groups[2].Value, '<rom\s[^>]*?\bname="([^"]*)"[^>]*?\bsize="(\d+)"[^>]*?\bcrc="([0-9a-fA-F]{8})"')) {
+            $ix.Keys["$($r.Groups[2].Value):$($r.Groups[3].Value.ToLowerInvariant())"] = $game
+            $ix.Names[[System.IO.Path]::GetFileNameWithoutExtension([System.Net.WebUtility]::HtmlDecode($r.Groups[1].Value))] = $game
+        }
+    }
+    $ix.Loose = @{}
+    # Retail before demos / kiosks / betas, USA before other regions.
+    foreach ($game in @($ix.Names.Values | Select-Object -Unique | Sort-Object { $_ -match '\((Demo|Kiosk|Beta|Proto|Sample|Promo)' }, { $_ -notmatch '\bUSA\b' })) {
+        $lt = Get-LooseTitle $game
+        if ($lt -and -not $ix.Loose.ContainsKey($lt)) { $ix.Loose[$lt] = $game }
+    }
+    $script:DatIndexCache[$Dat] = $ix
+    return $ix
+}
+
+function Write-ListSection {
+    param([string]$Title, [object[]]$Lines, [string]$Color = 'Yellow', [string]$Hint)
+    if ($Lines.Count -eq 0) { return }
+    Write-Host $Title -ForegroundColor $Color
+    $Lines | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" }
+    if ($Lines.Count -gt 15) { Write-Host "  ...and $($Lines.Count - 15) more" }
+    if ($Hint) { Write-Host "  $Hint" -ForegroundColor DarkGray }
+    Write-Host ''
+}
+
+function Invoke-CheckRoms {
+    param([string]$Console, [switch]$Yes)
+    Assert-ConsoleName $Console
+    $dir = Join-Path (Get-RomsDir) $Console
+    if (-not (Test-Path -LiteralPath $dir)) { Write-Host "EmuDeck has no $Console folder ($dir)."; return }
+    $all = @(Get-ChildItem -LiteralPath $dir -Recurse -File)
+    Write-Host "Checking $dir  ($($all.Count) files)"
+    Write-Host ''
+
+    # 1. Download folders: zipped games in a subfolder, or a torrent's Redump / No-Intro tree.
+    $dlTops = [ordered]@{}
+    foreach ($f in $all) {
+        $rel = $f.FullName.Substring($dir.Length).TrimStart('\')
+        if ($rel -notmatch '\\') { continue }
+        if ($f.Extension -in '.zip', '.7z', '.rar' -or $rel -match '(^|\\)(Redump|No-Intro)\\') {
+            $top = $rel.Split('\')[0]
+            if (-not $dlTops.Contains($top)) { $dlTops[$top] = New-Object System.Collections.ArrayList }
+            $null = $dlTops[$top].Add($f)
+        }
+    }
+    $inDl = @{}
+    foreach ($k in $dlTops.Keys) { foreach ($f in $dlTops[$k]) { $inDl[$f.FullName] = $true } }
+    $dlLines = @($dlTops.Keys | ForEach-Object { '{0}\   {1} files, {2}' -f $_, $dlTops[$_].Count, (Format-Size ([long](($dlTops[$_] | Measure-Object -Property Length -Sum).Sum))) })
+    Write-ListSection "Download folders inside EmuDeck's folder ($($dlLines.Count)) - emulators don't look inside these" $dlLines -Hint "They belong in $(Join-Path $Root $Console), where a Clean sorts them."
+
+    # What is left are games (and things that are not games, left alone).
+    $notGames = '.txt', '.torrent', '.m3u', '.nfo', '.jpg', '.jpeg', '.png', '.xml', '.ini', '.cfg', '.json', '.db', '.sav', '.srm', '.state', '.lnk', '.url'
+    $cia = @($all | Where-Object { $_.Extension -ieq '.cia' -and -not $inDl.ContainsKey($_.FullName) })
+    $games = @($all | Where-Object { -not $inDl.ContainsKey($_.FullName) -and $notGames -notcontains $_.Extension.ToLowerInvariant() -and $_.Extension -ine '.cia' })
+
+    # 2. Zipped disc games: disc emulators need them unzipped.
+    if ($RedumpSources.ContainsKey($Console)) {
+        $zipped = @($games | Where-Object { $_.Extension -in '.zip', '.7z', '.rar' } | ForEach-Object { $_.Name })
+        Write-ListSection "Zipped disc games ($($zipped.Count)) - disc emulators can't run these" $zipped -Hint "Put them in $(Join-Path $Root $Console) and Clean with Unzip ON."
+    }
+
+    # 3. Recognise every game against the DAT: by name, else by content.
+    $dat = Get-ConsoleDat $Console
+    $known = @(); $renamed = @(); $unknown = @()
+    if (-not $dat) { Write-Host "No DAT for $Console, so games can't be recognised (G on the main menu gets one)." -ForegroundColor DarkGray; Write-Host '' }
+    else {
+        $ix = Get-DatIndex $dat
+        # Compressed images (.chd, .rvz...) don't keep the DAT's CRCs: by name only.
+        $byNameOnly = '.chd', '.rvz', '.cso', '.wbfs', '.pbp', '.wua', '.nsp', '.xci'
+        $toRead = @($games | Where-Object { -not $ix.Names.ContainsKey($_.BaseName) -and $_.Extension -ine '.zip' -and $byNameOnly -notcontains $_.Extension.ToLowerInvariant() -and $_.Length -le 1GB })
+        $readSet = @{}
+        foreach ($f in $toRead) { $readSet[$f.FullName] = $true }
+        $readBytes = [long](($toRead | Measure-Object -Property Length -Sum).Sum)
+        if ($readBytes -gt 200MB) { Write-Host "Reading $($toRead.Count) files ($(Format-Size $readBytes)) to recognise them..." -ForegroundColor DarkGray; Write-Host '' }
+        foreach ($f in $games) {
+            $game = $null; $how = 'name'
+            if ($ix.Names.ContainsKey($f.BaseName)) { $game = $ix.Names[$f.BaseName] }
+            elseif ($f.Extension -ieq '.zip') {
+                $how = 'content'
+                foreach ($k in @(try { Get-ZipCrcs $f.FullName -WithSize } catch { })) { if ($ix.Keys.ContainsKey($k)) { $game = $ix.Keys[$k]; break } }
+            }
+            elseif ($readSet.ContainsKey($f.FullName)) {
+                $how = 'content'
+                $k = "$($f.Length):$(Get-FileCrc $f)"
+                if ($ix.Keys.ContainsKey($k)) { $game = $ix.Keys[$k] }
+            }
+            if (-not $game) {
+                # Last try, by title only: a trimmed or renamed dump of a game the DAT knows.
+                $lt = Get-LooseTitle $f.BaseName
+                if ($lt -and $ix.Loose.ContainsKey($lt)) { $game = $ix.Loose[$lt]; $how = 'title' }
+            }
+            $entry = [pscustomobject]@{ File = $f; Game = $game; Key = ($f.BaseName -replace '\s*\(Track \d+\)', ''); How = $how }
+            if (-not $game) { $unknown += $entry }
+            elseif ($how -ne 'name') { $renamed += $entry; $known += $entry }
+            else { $known += $entry }
+        }
+
+        Write-ListSection "Download-style names ($($renamed.Count)) - recognised by content, or (~) by title only" @($renamed | ForEach-Object { "$($_.File.Name)  $(if ($_.How -eq 'title') { '~' } else { '=' })  $($_.Game)" }) -Color Cyan `
+            -Hint 'Fine to keep. Not renamed on purpose: your saves are named after the file.'
+
+        # 4. The same game more than once (by any name), or in two formats (.chd and .cue).
+        $twice = @()
+        foreach ($g in ($known | Group-Object Game | Where-Object { @($_.Group.Key | Sort-Object -Unique).Count -gt 1 })) {
+            $twice += "$($g.Name):  " + (@($g.Group | Where-Object { $_.File.Extension -notin '.bin' } | ForEach-Object { $_.File.Name }) -join '  +  ')
+        }
+        foreach ($g in ($known | Group-Object Key | Where-Object { $_.Group.File.Extension -contains '.chd' -and @($_.Group.File.Extension | Where-Object { $_ -in '.cue', '.iso', '.gdi' }).Count -gt 0 })) {
+            $twice += "$($g.Name):  both .chd and the uncompressed original"
+        }
+        Write-ListSection "The same game more than once ($($twice.Count))" $twice -Hint 'Keep the one your saves belong to; the other only takes space.'
+
+        # 5. Several versions of one game (older revision next to a newer one, other regions).
+        $versions = @()
+        foreach ($t in (@($known | Select-Object -ExpandProperty Game -Unique) | Group-Object { Get-TitleKey $_ } | Where-Object { $_.Count -gt 1 })) {
+            $versions += ($t.Group -join '  +  ')
+        }
+        Write-ListSection "Several versions of one game ($($versions.Count))" $versions -Color Cyan -Hint 'Usually an older revision next to the newest; a Clean keeps only the newest.'
+
+        Write-ListSection "Not in the DAT ($($unknown.Count)) - hacks, translations, homebrew, or files the DAT doesn't list" @($unknown | ForEach-Object { $_.File.Name }) -Color DarkGray -Hint 'Left alone.'
+    }
+
+    if ($cia.Count -gt 0) { Write-Host "$($cia.Count) .cia files (3DS installs, e.g. from Super Injector) - left alone." -ForegroundColor DarkGray; Write-Host '' }
+
+    # 6. Disc images that 4) Compress would shrink.
+    $kind = Get-CompressKind $Console
+    if ($kind) {
+        $exts = @{ chd = @('.cue', '.gdi', '.iso'); rvz = @('.iso', '.gcm', '.wbfs'); cso = @('.iso') }[$kind]
+        $big = @($games | Where-Object { $exts -contains $_.Extension.ToLowerInvariant() -and $_.DirectoryName -eq $dir })
+        if ($big.Count -gt 0) { Write-Host "$($big.Count) disc images could be compressed to .$kind (4) Compress on the console's menu)." -ForegroundColor Cyan; Write-Host '' }
+    }
+
+    Write-Host "Checked: $($games.Count) games$(if ($dat) { ", $($known.Count) recognised" })." -ForegroundColor Green
+
+    # The one thing this offers to do: move download folders to the raw folder (same drive: instant).
+    if ($dlTops.Count -gt 0) {
+        $raw = Join-Path $Root $Console
+        Write-Host ''
+        if (-not $Yes) {
+            $a = (Read-Host "Move the download folders into $raw so a Clean can sort them? (y/N)").Trim()
+            if ($a -notmatch '^[Yy]') { Write-Host 'Left as they are.'; return }
+        }
+        $moved = 0; $kept = 0
+        foreach ($top in $dlTops.Keys) {
+            foreach ($f in $dlTops[$top]) {
+                $target = Join-Path $raw $f.FullName.Substring($dir.Length).TrimStart('\')
+                if (Test-Path -LiteralPath $target) { $kept++; continue }   # never overwrite
+                New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+                Move-Item -LiteralPath $f.FullName -Destination $target
+                $moved++
+            }
+            # Remove the folders left empty.
+            $topDir = Join-Path $dir $top
+            if (Test-Path -LiteralPath $topDir) {
+                Get-ChildItem -LiteralPath $topDir -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending |
+                    Where-Object { @(Get-ChildItem -LiteralPath $_.FullName -Force).Count -eq 0 } | Remove-Item -Force
+                if (@(Get-ChildItem -LiteralPath $topDir -Force).Count -eq 0) { Remove-Item -LiteralPath $topDir -Force }
+            }
+        }
+        Write-Host "Moved $moved files into $raw$(if ($kept) { " ($kept left: a file with that name is already there)" })." -ForegroundColor Green
+    }
+}
+
+# =====================================================================
+# Doctor: is everything this program needs in place?
+# =====================================================================
+function Write-Check {
+    param([bool]$Ok, [string]$What, [string]$Detail, [switch]$Warn)
+    $tag = $(if ($Ok) { ' ok ' } elseif ($Warn) { 'note' } else { ' !! ' })
+    $color = $(if ($Ok) { 'Green' } elseif ($Warn) { 'Yellow' } else { 'Red' })
+    Write-Host ('  [{0}] {1,-26} {2}' -f $tag, $What, $Detail) -ForegroundColor $color
+}
+
+function Invoke-Doctor {
+    Write-Host 'Health check (changes nothing)'
+    Write-Host ''
+    Write-Check $true 'PowerShell' "$($PSVersionTable.PSVersion)"
+    $probe = Join-Path $Root ('.write-test-' + [guid]::NewGuid().ToString('N'))
+    try { [System.IO.File]::WriteAllText($probe, 'x'); Remove-Item -LiteralPath $probe -Force; Write-Check $true 'This folder' "$Root (can write)" }
+    catch { Write-Check $false 'This folder' "$Root - can't write here: $($_.Exception.Message)" }
+
+    $igirExe = Join-Path $Root 'igir.exe'
+    if (-not (Test-Path -LiteralPath $igirExe)) { $cmd = Get-Command igir -ErrorAction SilentlyContinue; if ($cmd) { $igirExe = $cmd.Source } }
+    $ver = Get-IgirVersion $igirExe
+    if ($ver) { Write-Check $true 'igir' "v$ver  ($igirExe)" }
+    else { Write-Check $false 'igir' 'not found - U on the main menu downloads it' }
+    $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    Write-Check (Test-Path -LiteralPath $tar) 'tar (big .7z/.rar)' $(if (Test-Path -LiteralPath $tar) { $tar } else { 'missing (Windows 10 1803+ has it); big multi-game .7z/.rar archives cannot be unpacked' }) -Warn
+
+    $roms = Get-RomsDir
+    if (Test-Path -LiteralPath $roms) { Write-Check $true 'EmuDeck roms folder' "$roms ($(@(Get-ChildItem -LiteralPath $roms -Directory).Count) console folders)" }
+    else { Write-Check $false 'EmuDeck roms folder' "$roms is not there - S on the main menu runs setup" }
+    $bios = Get-BiosDir
+    Write-Check (Test-Path -LiteralPath $bios) 'EmuDeck bios folder' $(if (Test-Path -LiteralPath $bios) { $bios } else { "$bios is not there (BIOS checks will say missing)" }) -Warn
+
+    foreach ($t in @(@('chdman.exe', 'CHD (PS1, PS2...)'), @('DolphinTool.exe', 'RVZ (GameCube, Wii)'), @('ciso.exe', 'CSO (PSP)'))) {
+        $p = Find-Tool $t[0]
+        Write-Check ([bool]$p) "Compress: $($t[0])" $(if ($p) { "$p" } else { "not found - $($t[1]) can't be compressed (comes with EmuDeck)" }) -Warn
+    }
+
+    # qBittorrent, for Get from torrent.
+    $ini = Join-Path $env:APPDATA 'qBittorrent\qBittorrent.ini'
+    if (-not (Test-Path -LiteralPath $ini)) { Write-Check $false 'qBittorrent' 'not installed (only needed for Get from torrent)' -Warn }
+    else {
+        $iniText = Get-Content -LiteralPath $ini -Raw
+        $webOn = $iniText -match '(?m)^WebUI\\Enabled=true'
+        $noAuth = $iniText -match '(?m)^WebUI\\LocalHostAuth=false'
+        if (-not $webOn -or -not $noAuth) { Write-Check $false 'qBittorrent Web UI' $QbitHowTo }
+        elseif (-not (Get-Process qbittorrent -ErrorAction SilentlyContinue)) { Write-Check $true 'qBittorrent Web UI' 'set up right (qBittorrent is closed now; Get from torrent needs it open)' }
+        else {
+            try { $null = Connect-Qbit; Write-Check $true 'qBittorrent Web UI' "answering at $($script:Qbit.Base)" }
+            catch { Write-Check $false 'qBittorrent Web UI' $_.Exception.Message }
+        }
+    }
+
+    # Free space where the work happens.
+    $drives = @([System.IO.Path]::GetPathRoot($Root))
+    if (Test-Path -LiteralPath $roms) { $drives += [System.IO.Path]::GetPathRoot($roms) }
+    foreach ($d in ($drives | Sort-Object -Unique)) {
+        $di = New-Object System.IO.DriveInfo $d
+        $pct = [math]::Round(100 * $di.AvailableFreeSpace / [math]::Max([long]1, $di.TotalSize))
+        Write-Check ($pct -ge 10) "Free space $d" "$(Format-Size $di.AvailableFreeSpace) of $(Format-Size $di.TotalSize) ($pct%)" -Warn
+    }
+
+    # DATs: one per ready console, and how old (new dumps arrive all the time).
+    Write-Host ''
+    Write-Host '  DATs:'
+    $datsRoot = Join-Path $Root '_dats'
+    $any = $false
+    if (Test-Path -LiteralPath $datsRoot) {
+        foreach ($c in @(Get-ChildItem -LiteralPath $datsRoot -Directory | Sort-Object Name | ForEach-Object { $_.Name })) {
+            $any = $true
+            $d = Get-ConsoleDat $c
+            if (-not $d) { Write-Check $false $c 'folder but no .dat/.xml in it (D on the main menu)'; continue }
+            # The date the DAT was made is in its name: (20261006-003425) or (2026-06-15 03-41-38).
+            $leaf = Split-Path $d -Leaf
+            $made = (Get-Item -LiteralPath $d).LastWriteTime
+            $m = [regex]::Match($leaf, '\((\d{4})-?(\d{2})-?(\d{2})[ -]\d')
+            if ($m.Success) { $made = Get-Date -Year ([int]$m.Groups[1].Value) -Month ([int]$m.Groups[2].Value) -Day ([int]$m.Groups[3].Value) }
+            $age = [int]((Get-Date) - $made).TotalDays
+            Write-Check ($age -le 180) $c "made $($made.ToString('yyyy-MM-dd')) ($age days)  $leaf$(if ($age -gt 180) { ' - G on the main menu gets a newer one' })" -Warn
+        }
+    }
+    if (-not $any) { Write-Check $false 'DATs' 'none yet - G on the main menu' }
+    if (Test-Path -LiteralPath $RatingsFile) {
+        $age = ((Get-Date) - (Get-Item -LiteralPath $RatingsFile).LastWriteTime).Days
+        Write-Check ($age -le 180) 'Popularity ratings' "$age days old (LaunchBox; refreshed when you use Keep only the most popular)" -Warn
+    }
+    else { Write-Check $true 'Popularity ratings' 'not downloaded yet (only needed for Keep only the most popular)' }
+}
+
+# =====================================================================
+# One action on several consoles, each with its own saved choices
+# =====================================================================
+# The arguments Preview / Clean / Get from torrent get from a console's saved choices.
+function Get-RangeArgs {
+    param([string]$Console, $S)
+    $range = @{
+        Console         = $Console
+        Region          = ($S.Region -split ',')
+        KeepUnlicensed  = [bool]$S.KeepUnlicensed
+        KeepAftermarket = [bool]$S.KeepAftermarket
+        Top             = [int]$S.Top
+        Report          = [bool]$S.Report
+    }
+    if ($Dat) { $range['Dat'] = $Dat }
+    return $range
+}
+
+function Start-SeveralConsoles {
+    param([string[]]$Consoles)
+    Show-Header
+    Write-Host 'One action on several consoles'
+    Write-Host ''
+    for ($i = 0; $i -lt $Consoles.Count; $i++) { Write-Host ('  {0,2}) {1}' -f ($i + 1), $Consoles[$i]) }
+    Write-Host ''
+    $pick = (Read-Host 'Which? A for all, or numbers split by spaces (Enter to go back)').Trim()
+    if ($pick -eq '') { return }
+    $chosen = @()
+    if ($pick -match '^[Aa]$') { $chosen = @($Consoles) }
+    else {
+        foreach ($x in @($pick -split '\s+' | Where-Object { $_ -ne '' })) {
+            $xn = 0
+            if ([int]::TryParse($x, [ref]$xn) -and $xn -ge 1 -and $xn -le $Consoles.Count) { $chosen += $Consoles[$xn - 1] }
+        }
+        $chosen = @($chosen | Select-Object -Unique)
+    }
+    if ($chosen.Count -eq 0) { return }
+
+    Show-Header
+    Write-Host "Consoles: $($chosen -join ', ')"
+    Write-Host ''
+    Write-Host '  1) Preview           changes nothing'
+    Write-Host '  2) Clean             each with its saved choices (shown below)'
+    Write-Host '  3) Compress          disc consoles only; deletes each original once compressed'
+    Write-Host '  4) Send to EmuDeck   skips games already there'
+    Write-Host '  5) Check EmuDeck folder   report only'
+    Write-Host '  B) Back'
+    Write-Host ''
+    $a = (Read-Host 'Pick a number').Trim()
+    $action = @{ '1' = 'Preview'; '2' = 'Clean'; '3' = 'Compress'; '4' = 'Send to EmuDeck'; '5' = 'Check EmuDeck folder' }[$a]
+    if (-not $action) { return }
+    if ($action -eq 'Compress') { $chosen = @($chosen | Where-Object { Get-CompressKind $_ }) }
+    if ($chosen.Count -eq 0) { Write-Host 'None of these is a disc console; nothing to compress.'; Wait-Enter; return }
+
+    Write-Host ''
+    if ($action -in 'Preview', 'Clean') {
+        foreach ($c in $chosen) {
+            $s = Get-ConsoleSettings $c
+            $how = $(if ($action -eq 'Clean') { "   [$($s.Mode)$(if ($s.Extract -and $s.Mode -ne 'link') { ' + unzip' })]" })
+            Write-Host ('  {0,-12} {1}{2}' -f $c, (Format-Range $s), $how)
+        }
+        Write-Host '  (change a console''s choices on its own menu)' -ForegroundColor DarkGray
+        Write-Host ''
+    }
+    if ($action -ne 'Preview' -and $action -ne 'Check EmuDeck folder') {
+        $ok = (Read-Host "$action $($chosen.Count) consoles without asking again for each? (y/N)").Trim()
+        if ($ok -notmatch '^[Yy]') { Write-Host 'Cancelled.'; Wait-Enter; return }
+    }
+
+    $results = [ordered]@{}
+    foreach ($c in $chosen) {
+        Write-Host ''
+        Write-Host ('=' * 50) -ForegroundColor Cyan
+        Write-Host "   $c - $action" -ForegroundColor Cyan
+        Write-Host ('=' * 50) -ForegroundColor Cyan
+        try {
+            $s = Get-ConsoleSettings $c
+            $range = Get-RangeArgs $c $s
+            $range['Root'] = $Root
+            if ($Igir) { $range['Igir'] = $Igir }
+            switch ($action) {
+                'Preview' { Invoke-Clean @range -Preview }
+                'Clean' { Invoke-Clean @range -Mode $s.Mode -Extract:([bool]$s.Extract -and $s.Mode -ne 'link') -Yes }
+                'Compress' { Invoke-Compress -Console $c -Yes }
+                'Send to EmuDeck' { Invoke-SendToEmuDeck -Console $c -Yes -NoClearPrompt }
+                'Check EmuDeck folder' { Invoke-CheckRoms -Console $c -Yes:$false }
+            }
+            $results[$c] = 'done'
+        }
+        catch {
+            Write-Host "Problem: $($_.Exception.Message)" -ForegroundColor Red
+            $results[$c] = "problem: $($_.Exception.Message)"
+        }
+    }
+    Write-Host ''
+    Write-Host '---------------------------------------------'
+    Write-Host "$action - summary"
+    foreach ($k in $results.Keys) {
+        Write-Host ('  {0,-12} {1}' -f $k, $results[$k]) -ForegroundColor $(if ($results[$k] -eq 'done') { 'Green' } else { 'Red' })
+    }
+    Wait-Enter
+}
+
+# =====================================================================
 # Send to EmuDeck: move the clean set into EmuDeck's roms folder
 # =====================================================================
 function Invoke-SendToEmuDeck {
-    param([string]$Console, [switch]$Yes)
+    param([string]$Console, [switch]$Yes, [switch]$NoClearPrompt)
     Assert-ConsoleName $Console
 
     $from = Join-Path (Join-Path $Root '_clean') $Console
@@ -2140,20 +2657,17 @@ function Invoke-SendToEmuDeck {
     $files = @(Get-ChildItem -LiteralPath $from -Recurse -File)
     if ($files.Count -eq 0) {
         Write-Host "Everything from the clean set is already in EmuDeck ($from is empty)."
-        Request-ClearLeftovers $Console
+        if (-not $NoClearPrompt) { Request-ClearLeftovers $Console }
         return
     }
 
-    # What is already in the EmuDeck folder, by name without extension, so
-    # "FireRed.gba" there counts as already having "FireRed.zip".
-    $there = @{}
-    if (Test-Path -LiteralPath $to) {
-        Get-ChildItem -LiteralPath $to -Recurse -File | ForEach-Object { $there[$_.BaseName] = $_.Name }
-    }
-
+    # What EmuDeck's folder already has: by name without extension (so "FireRed.gba"
+    # there counts as having "FireRed.zip"), or by content under any other name.
+    Write-Host 'Checking which games EmuDeck already has (by name and by content)...'
+    $have = Get-AlreadyThere -Files $files -To $to -Dat (Get-ConsoleDat $Console)
     $move = @(); $skip = @()
     foreach ($f in $files) {
-        if ($there.ContainsKey($f.BaseName)) { $skip += [pscustomobject]@{ File = $f; Why = "already there as $($there[$f.BaseName])" } }
+        if ($have.ContainsKey($f.FullName)) { $skip += [pscustomobject]@{ File = $f; Why = $have[$f.FullName] } }
         else { $move += $f }
     }
     $bytes = ($move | Measure-Object -Property Length -Sum).Sum
@@ -2168,7 +2682,7 @@ function Invoke-SendToEmuDeck {
     if ($skip.Count -gt 10) { Write-Host "  ...and $($skip.Count - 10) more" }
     Write-Host 'Nothing in the EmuDeck folder is overwritten or deleted.'
     Write-Host ''
-    if ($move.Count -eq 0) { Write-Host 'Nothing new to move.'; Request-ClearLeftovers $Console; return }
+    if ($move.Count -eq 0) { Write-Host 'Nothing new to move.'; if (-not $NoClearPrompt) { Request-ClearLeftovers $Console }; return }
 
     if (-not $Yes) {
         $answer = (Read-Host 'Move them now? (y/N)').Trim()
@@ -2191,7 +2705,7 @@ function Invoke-SendToEmuDeck {
     }
     $null = Update-M3u $to
     if (Get-CompressKind $Console) { Write-Host 'Tip: 4) Compress on the console''s menu shrinks disc games (it works on EmuDeck''s folder too).' }
-    Request-ClearLeftovers $Console
+    if (-not $NoClearPrompt) { Request-ClearLeftovers $Console }
 }
 
 function Get-RomsDir {
@@ -2353,13 +2867,13 @@ function Invoke-ClearLeftovers {
     $inRoms = @()
     if (Test-Path -LiteralPath $to) { $inRoms = @(Get-ChildItem -LiteralPath $to -Recurse -File) }
     if ($inRoms.Count -eq 0) { throw "EmuDeck's $Console folder ($to) is empty. Send the clean set first; nothing was deleted." }
-    $there = @{}
-    $inRoms | ForEach-Object { $there[$_.BaseName] = $true }
-
-    # Safety 2: everything still in _clean must already be in EmuDeck (a duplicate).
+    # Safety 2: everything still in _clean must already be in EmuDeck (a duplicate,
+    # by name or by content - the same test Send uses).
     $leftClean = @()
     if (Test-Path -LiteralPath $clean) { $leftClean = @(Get-ChildItem -LiteralPath $clean -Recurse -File) }
-    $notSent = @($leftClean | Where-Object { -not $there.ContainsKey($_.BaseName) })
+    $have = @{}
+    if ($leftClean.Count -gt 0) { $have = Get-AlreadyThere -Files $leftClean -To $to -Dat (Get-ConsoleDat $Console) }
+    $notSent = @($leftClean | Where-Object { -not $have.ContainsKey($_.FullName) })
     if ($notSent.Count -gt 0) {
         Write-Host "$($notSent.Count) clean games are not in EmuDeck yet, for example:" -ForegroundColor Yellow
         $notSent | Select-Object -First 5 | ForEach-Object { Write-Host "  $($_.Name)" }
@@ -2401,7 +2915,7 @@ function Invoke-ClearLeftovers {
     Write-Host ''
     Write-Host 'This will delete FOR GOOD (not the Recycle Bin):'
     Write-Host "  Raw download $raw : $($rawFiles.Count) files (the folder itself stays, empty)"
-    Write-Host "  Duplicates in $clean : $($leftClean.Count) files (already in EmuDeck in another format)"
+    Write-Host "  Duplicates in $clean : $($leftClean.Count) files (already in EmuDeck, by name or content)"
     Write-Host "  Space freed: $(Format-Size $bytes)"
     Write-Host ''
     if ($orphans.Count -gt 0) {
@@ -3173,6 +3687,8 @@ EVERYDAY USE
                             .m3u playlist so the emulator can swap discs.
        5) Send to EmuDeck   moves the clean set into Emulation\roms\<console>
        6) Clear leftovers   deletes the raw download and duplicates for good
+       7) Check EmuDeck     report on EmuDeck's folder: download folders, the
+                            same game twice, versions, names not in the DAT
   Everything that changes or deletes files asks "Are you sure? (y/N)" first,
   and a clean warns you if it may not fit on the drive.
 
@@ -3182,6 +3698,9 @@ OTHER MENU OPTIONS
   U) Update igir      get the newest igir from the internet
   P) Make portable zip  rebuild RomCleaner-portable.zip from this copy
   D) Troubleshooting  consoles that are not ready yet, and why
+  H) Health check     igir, compression tools, qBittorrent, space, DAT ages
+  In the C list, A runs one action (Preview, Clean, Compress, Send, Check)
+  on several consoles, each with its own saved choices.
 
 AFTER CLEANING
   For disc games, 4) Compress shrinks them (or run EmuDeck's Compression Tool).
@@ -3319,6 +3838,8 @@ function Start-ConsoleMenu {
         else { Write-Host '  4) Compress          (not for this console: only disc games get compressed)' -ForegroundColor DarkGray }
         Write-Host '  5) Send to EmuDeck   Moves the clean set into EmuDeck''s roms folder (skips games already there).'
         Write-Host '  6) Clear leftovers   After sending: deletes the raw download and duplicates for good. Asks first.'
+        Write-Host '  7) Check EmuDeck     Report on EmuDeck''s folder: download folders, the same game twice, names'
+        Write-Host '                       not in the DAT. Changes nothing (.cia files and hacks are left alone).'
         Write-Host '  B) Back'
         Write-Host ''
         $a = (Read-Host 'Pick a number').Trim()
@@ -3329,15 +3850,7 @@ function Start-ConsoleMenu {
             $s = Edit-RunSettings -Console $Console -Action $action
             if (-not $s) { continue }
             Show-Header
-            $range = @{
-                Console         = $Console
-                Region          = ($s.Region -split ',')
-                KeepUnlicensed  = [bool]$s.KeepUnlicensed
-                KeepAftermarket = [bool]$s.KeepAftermarket
-                Top             = [int]$s.Top
-                Report          = [bool]$s.Report
-            }
-            if ($Dat) { $range['Dat'] = $Dat }
+            $range = Get-RangeArgs $Console $s
             try {
                 if ($action -eq 'torrent') {
                     $job = Invoke-TorrentPick @range
@@ -3362,11 +3875,12 @@ function Start-ConsoleMenu {
             catch { Write-Host ''; Write-Host "Problem: $($_.Exception.Message)" -ForegroundColor Red }
             Wait-Enter
         }
-        elseif ($a -in '4', '5', '6') {
+        elseif ($a -in '4', '5', '6', '7') {
             Show-Header
             try {
                 if ($a -eq '4') { Invoke-Compress -Console $Console }
                 elseif ($a -eq '5') { Invoke-SendToEmuDeck -Console $Console }
+                elseif ($a -eq '7') { Invoke-CheckRoms -Console $Console }
                 else { Invoke-ClearLeftovers -Console $Console }
             }
             catch { Write-Host "Problem: $($_.Exception.Message)" -ForegroundColor Red }
@@ -3410,6 +3924,7 @@ function Start-Menu {
         Write-Host "  C) Consoles that are ready ($($consoles.Count))"
         Write-Host '  G) Get or update a DAT'
         Write-Host '  D) Consoles that are not ready (troubleshooting)'
+        Write-Host '  H) Health check (igir, tools, qBittorrent, free space, DAT ages)'
         Write-Host '  S) Setup (EmuDeck roms folder, console folders)'
         Write-Host '  U) Update igir'
         Write-Host '  P) Make portable zip (copy this program to another device)'
@@ -3418,10 +3933,11 @@ function Start-Menu {
         $pick = (Read-Host 'Pick a letter').Trim()
         if ($pick -match '^[Qq]$') { return }
 
-        if ($pick -match '^[SsUuPp]$') {
+        if ($pick -match '^[SsUuPpHh]$') {
             Show-Header
             try {
                 if ($pick -match '^[Ss]$') { Invoke-Setup }
+                elseif ($pick -match '^[Hh]$') { Invoke-Doctor }
                 elseif ($pick -match '^[Uu]$') { Invoke-UpdateIgir }
                 else { Invoke-MakePortable }
             }
@@ -3545,10 +4061,12 @@ function Start-ConsolePicker {
             Write-Host ('  {0,2}) {1,-14} raw {2,-9} clean {3,-6} EmuDeck {4,-6} BIOS {5}' -f ($i + 1), $c, $raw, $clean, $emu, $bios) -ForegroundColor $color
         }
         Write-Host ''
+        if ($Consoles.Count -gt 1) { Write-Host '  A) One action on several consoles (Preview, Clean, Compress, Send, Check)' }
         Write-Host '  B) Back'
         Write-Host ''
         $pick = (Read-Host 'Pick a number').Trim()
         if ($pick -match '^[Bb]$' -or $pick -eq '') { return }
+        if ($pick -match '^[Aa]$' -and $Consoles.Count -gt 1) { Start-SeveralConsoles $Consoles; continue }
         $n = 0
         if (-not [int]::TryParse($pick, [ref]$n)) { continue }
         if ($n -lt 1 -or $n -gt $Consoles.Count) { continue }
@@ -3587,6 +4105,12 @@ elseif ($Console -and $FromTorrent) {
     $job = Invoke-TorrentPick -Console $Console -Region $Region -KeepUnlicensed:$KeepUnlicensed -KeepAftermarket:$KeepAftermarket `
         -Top $Top -Report:$Report -Yes:$Yes -Dat $Dat -Torrent $Torrent
     if ($job) { $null = Wait-ForTorrent $job }
+}
+elseif ($Doctor) {
+    Invoke-Doctor
+}
+elseif ($Console -and $CheckRoms) {
+    Invoke-CheckRoms -Console $Console -Yes:$Yes
 }
 elseif ($Console -and $Compress) {
     Invoke-Compress -Console $Console -Yes:$Yes
