@@ -79,6 +79,13 @@ exit /b
   Games already there (same name, any format) are skipped; nothing there is
   overwritten or deleted. Example: Clean-Roms.bat -Console gba -Send
 
+.PARAMETER Compress
+  Shrink this console's disc games, like EmuDeck's Compression Tool: CHD for
+  PS1/PS2/Saturn/Sega CD/Dreamcast..., RVZ for GameCube/Wii, CSO for PSP.
+  Works on the clean set, or on EmuDeck's folder if the clean set has none.
+  Each original is deleted once its compressed copy is made. Asks first.
+  Example: Clean-Roms.bat -Console psx -Compress
+
 .PARAMETER ClearLeftovers
   After the clean set is in EmuDeck: permanently delete this console's raw
   download and the duplicates left in _clean, to free the space. Refuses if
@@ -156,6 +163,7 @@ param(
     [string]$GetDat,
 
     [switch]$Send,
+    [switch]$Compress,
     [switch]$ClearLeftovers,
     [string]$RomsDir,
 
@@ -1117,6 +1125,8 @@ function Invoke-Clean {
         Write-Host "After you are happy, the rest of $inputDir can be deleted."
     }
 
+    if ($cmds -contains 'extract') { $null = Update-M3u $outputDir }
+
     if ($Report) {
         # ---- the one report for this clean
         $r = New-Object System.Collections.Generic.List[string]
@@ -1794,6 +1804,327 @@ function Invoke-GetAllDats {
 # =====================================================================
 
 # =====================================================================
+# BIOS check: does EmuDeck's bios folder have what each console needs?
+# =====================================================================
+# Key = console folder name. Each entry is one BIOS the console's emulator
+# looks for: Files = the names it looks for (any one is enough, paths relative
+# to Emulation\bios), Md5 = known good dumps (a file with one of these hashes is
+# found under any name), Optional = games run without it (most or all of them).
+# Ps2 = found by what is inside (PCSX2 accepts any name, e.g. .BIN or .ROM0).
+$BiosNeeds = @{
+    psx           = @(@{ Name = 'PS1 BIOS'; Files = @('scph5501.bin', 'scph1001.bin', 'scph7001.bin', 'scph5500.bin', 'scph5502.bin', 'scph101.bin', 'scph7502.bin', 'scph1000.bin', 'psxonpsp660.bin', 'ps1_rom.bin')
+                         Md5 = @('924e392ed05558ffdb115408c263dccf', '490f666e1afb15b7362b406ed1cea246', '1e68c231d0896b7eadcad1d7d8e76129', '8dd7d5296a650fac7319bce665a6a53c', '32736f17079d0b2b7024407c39bd3050', '6e3735ff4c7dc899ee98981385f6f3d0') })
+    ps2           = @(@{ Name = 'PS2 BIOS'; Ps2 = $true })
+    ps3           = @(@{ Name = 'PS3 firmware (install it in RPCS3 once)'; Files = @('PS3UPDAT.PUP') })
+    gb            = @(@{ Name = 'Game Boy boot ROM'; Files = @('gb_bios.bin'); Md5 = @('32fbbd84168d3482956eb3c5051637f5'); Optional = $true })
+    gbc           = @(@{ Name = 'Game Boy Color boot ROM'; Files = @('gbc_bios.bin'); Md5 = @('dbfce9db9deaa2567f6a84fde55f9680'); Optional = $true })
+    gba           = @(@{ Name = 'GBA BIOS'; Files = @('gba_bios.bin'); Md5 = @('a860e8c0b6d573d191e4ec7db1b1e4f6'); Optional = $true })
+    nds           = @(@{ Name = 'DS ARM7 BIOS'; Files = @('bios7.bin', 'biosnds7.rom'); Md5 = @('df692a80a5b1bc90728bc3dfc76cd948'); Optional = $true },
+                      @{ Name = 'DS ARM9 BIOS'; Files = @('bios9.bin', 'biosnds9.rom'); Md5 = @('a392174eb3e572fed6447e956bde4b25'); Optional = $true },
+                      @{ Name = 'DS firmware'; Files = @('firmware.bin'); Optional = $true })
+    fds           = @(@{ Name = 'Disk System BIOS'; Files = @('disksys.rom'); Md5 = @('ca30b50f880eb660a320674ed365ef7a') })
+    n64dd         = @(@{ Name = '64DD IPL'; Files = @('64DD_IPL.bin') })
+    segacd        = @(@{ Name = 'Sega CD BIOS'; Files = @('bios_CD_U.bin', 'bios_CD_E.bin', 'bios_CD_J.bin') })
+    saturn        = @(@{ Name = 'Saturn BIOS'; Files = @('saturn_bios.bin', 'sega_101.bin', 'mpr-17933.bin') })
+    dreamcast     = @(@{ Name = 'Dreamcast BIOS'; Files = @('dc\dc_boot.bin', 'dc_boot.bin'); Optional = $true })
+    pcenginecd    = @(@{ Name = 'CD System Card 3'; Files = @('syscard3.pce') })
+    pcfx          = @(@{ Name = 'PC-FX BIOS'; Files = @('pcfx.rom') })
+    '3do'         = @(@{ Name = '3DO BIOS'; Files = @('panafz10.bin', 'panafz1.bin', 'panafz10-norsa.bin', 'goldstar.bin') })
+    neogeocd      = @(@{ Name = 'Neo Geo CD BIOS'; Files = @('neocd\neocd_f.rom', 'neocd\neocd_sf.rom', 'neocd\neocd_t.rom', 'neocd\neocd_st.rom', 'neocd\neocd_z.rom', 'neocd\front-sp1.bin', 'neocd\top-sp1.bin', 'neocd\uni-bioscd.rom') })
+    atari5200     = @(@{ Name = '5200 BIOS'; Files = @('5200.rom') })
+    atari7800     = @(@{ Name = '7800 BIOS'; Files = @('7800 BIOS (U).rom'); Optional = $true })
+    atarilynx     = @(@{ Name = 'Lynx boot ROM'; Files = @('lynxboot.img') })
+    colecovision  = @(@{ Name = 'ColecoVision BIOS'; Files = @('colecovision.rom') })
+    intellivision = @(@{ Name = 'Intellivision EXEC'; Files = @('exec.bin') }, @{ Name = 'Intellivision GROM'; Files = @('grom.bin') })
+    odyssey2      = @(@{ Name = 'Odyssey 2 BIOS'; Files = @('o2rom.bin') })
+}
+# Same hardware, other folder names.
+foreach ($pair in @(@('megacd', 'segacd'), @('megacdjp', 'segacd'), @('saturnjp', 'saturn'), @('tg-cd', 'pcenginecd'),
+        @('neogeocdjp', 'neogeocd'), @('videopac', 'odyssey2'), @('sgb', 'gb'))) {
+    $BiosNeeds[$pair[0]] = $BiosNeeds[$pair[1]]
+}
+# Consoles whose emulators need no BIOS file (shown as "none needed").
+$NoBiosNeeded = @('psp', 'gc', 'wii', 'wiiu', 'xbox360', 'n3ds', 'switch', 'snes', 'sfc', 'snesna', 'nes', 'famicom', 'n64',
+    'genesis', 'megadrive', 'megadrivejp', 'mastersystem', 'gamegear', 'sega32x', 'sega32xjp', 'sega32xna', 'sg-1000',
+    'pcengine', 'tg16', 'supergrafx', 'ngp', 'ngpc', 'wonderswan', 'wonderswancolor', 'virtualboy', 'atari2600',
+    'atarijaguar', 'satellaview', 'sufami', 'gameandwatch', 'vectrex', 'megaduck', 'arduboy', 'pokemini')
+
+function Get-BiosDir { return (Join-Path (Split-Path (Get-RomsDir) -Parent) 'bios') }
+
+$script:Md5Cache = @{}
+function Get-Md5 {
+    param([System.IO.FileInfo]$File)
+    $key = '{0}|{1}|{2}' -f $File.FullName, $File.Length, $File.LastWriteTimeUtc.Ticks
+    if (-not $script:Md5Cache.ContainsKey($key)) {
+        $script:Md5Cache[$key] = (Get-FileHash -LiteralPath $File.FullName -Algorithm MD5).Hash.ToLowerInvariant()
+    }
+    return $script:Md5Cache[$key]
+}
+
+# A PS2 BIOS (main ROM): 4-8 MB, with a ROMDIR that lists ROMVER and OSDSYS.
+# (The DVD player ROM, .ROM1, has a ROMDIR too, but no OSDSYS.)
+function Test-Ps2Bios {
+    param([System.IO.FileInfo]$File)
+    if ($File.Length -lt 4MB -or $File.Length -gt 8MB) { return $false }
+    try {
+        $fs = [System.IO.File]::OpenRead($File.FullName)
+        try { $buf = New-Object byte[] 65536; $n = $fs.Read($buf, 0, $buf.Length) } finally { $fs.Dispose() }
+        $t = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+        return ($t.Contains('ROMDIR') -and $t.Contains('ROMVER') -and $t.Contains('OSDSYS'))
+    }
+    catch { return $false }
+}
+
+# One line per BIOS the console needs: State = ok / warn / missing / optional.
+function Get-BiosStatus {
+    param([string]$Console)
+    if (-not $BiosNeeds.ContainsKey($Console)) { return @() }
+    $dir = Get-BiosDir
+    $rootFiles = @()
+    if (Test-Path -LiteralPath $dir) { $rootFiles = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue) }
+    $out = @()
+    foreach ($b in $BiosNeeds[$Console]) {
+        $state = $(if ($b.Optional) { 'optional' } else { 'missing' })
+        $text = ''
+        if ($b.Ps2) {
+            $text = 'not found (any 4 MB PS2 BIOS dump, in bios or bios\pcsx2\bios)'
+            $hit = @($dir, (Join-Path $dir 'pcsx2\bios'), (Join-Path $dir 'ps2')) |
+                Where-Object { Test-Path -LiteralPath $_ } |
+                ForEach-Object { Get-ChildItem -LiteralPath $_ -File -ErrorAction SilentlyContinue } |
+                Where-Object { Test-Ps2Bios $_ } | Select-Object -First 1
+            if ($hit) { $state = 'ok'; $text = "found: $($hit.FullName.Substring($dir.Length).TrimStart('\'))" }
+        }
+        else {
+            $text = "not found (looks for: $($b.Files -join ', '))"
+            $md5 = @($b.Md5 | Where-Object { $_ })
+            $named = $b.Files | ForEach-Object { Join-Path $dir $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if ($named) {
+                $f = Get-ChildItem -LiteralPath (Split-Path $named -Parent) -Filter (Split-Path $named -Leaf) | Select-Object -First 1   # its real spelling
+                $rel = $f.FullName.Substring($dir.Length).TrimStart('\')
+                if ($md5.Count -eq 0) { $state = 'ok'; $text = "found: $rel" }
+                elseif ($md5 -contains (Get-Md5 $f)) { $state = 'ok'; $text = "found: $rel (good dump)" }
+                else { $state = 'warn'; $text = "found: $rel, but it is not a known good dump (may still work)" }
+            }
+            elseif ($md5.Count -gt 0) {
+                # Right file under another name? (BIOS files are small, so only small ones are hashed.)
+                $other = $rootFiles | Where-Object { $_.Length -le 4MB -and $md5 -contains (Get-Md5 $_) } | Select-Object -First 1
+                if ($other -and $Console -eq 'psx') { $state = 'ok'; $text = "found: $($other.Name) (good dump)" }   # DuckStation finds it by content
+                elseif ($other -and $b.Optional) { $state = 'ok'; $text = "found as $($other.Name) (good dump; some emulators look for $($b.Files[0]))" }
+                elseif ($other) { $state = 'warn'; $text = "found as $($other.Name) (good dump), but emulators look for $($b.Files[0]) - copy it to that name if games won't start" }
+            }
+        }
+        $out += [pscustomobject]@{ Name = $b.Name; State = $state; Text = $text }
+    }
+    return $out
+}
+
+# Short form for the console list.
+function Get-BiosSummary {
+    param([string]$Console)
+    if ($NoBiosNeeded -contains $Console) { return 'none needed' }
+    $st = @(Get-BiosStatus $Console)
+    if ($st.Count -eq 0) { return '?' }
+    if ($st.State -contains 'missing') { return 'MISSING' }
+    if ($st.State -contains 'warn') { return 'check' }
+    if (@($st | Where-Object { $_.State -ne 'optional' }).Count -eq 0) { return 'optional, none found' }
+    if ($st.State -contains 'optional') { return 'ok (optional missing)' }
+    return 'ok'
+}
+
+function Write-BiosStatus {
+    param([string]$Console)
+    if ($NoBiosNeeded -contains $Console) { Write-Host 'BIOS:        none needed'; return }
+    $st = @(Get-BiosStatus $Console)
+    if ($st.Count -eq 0) { Write-Host 'BIOS:        (not known for this console)'; return }
+    $label = 'BIOS:'
+    foreach ($s in $st) {
+        $color = @{ ok = 'Green'; warn = 'Yellow'; missing = 'Red'; optional = 'DarkGray' }[$s.State]
+        $tag = @{ ok = 'ok'; warn = 'check'; missing = 'MISSING'; optional = 'optional' }[$s.State]
+        Write-Host ('{0,-13}{1,-9}{2} - {3}' -f $label, $tag, $s.Name, $s.Text) -ForegroundColor $color
+        $label = ''
+    }
+}
+
+# =====================================================================
+# Multi-disc games: one .m3u playlist per game, so emulators can swap discs
+# =====================================================================
+# "Final Fantasy VII (USA) (Disc 1).chd" + "(Disc 2)" ... -> "Final Fantasy VII (USA).m3u".
+# Each disc is listed once, by its best file (.chd over .cue, .cue over .iso...).
+# A playlist that is already there is only rewritten when a file it lists is gone
+# (for example after Compress turned the .cue into a .chd), so your own stay as they are.
+function Update-M3u {
+    param([string]$Dir)
+    if (-not (Test-Path -LiteralPath $Dir)) { return 0 }
+    $rank = @{ '.chd' = 1; '.rvz' = 2; '.cso' = 3; '.pbp' = 4; '.cue' = 5; '.gdi' = 6; '.ccd' = 7; '.iso' = 8 }
+    $discs = @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $rank.ContainsKey($_.Extension.ToLowerInvariant()) -and $_.BaseName -match '\((Disc|CD) ?\d+[^)]*\)' })
+    $made = 0
+    $utf8 = New-Object System.Text.UTF8Encoding($false)   # no BOM: some emulators trip on it
+    foreach ($game in ($discs | Group-Object { (($_.BaseName -replace '\s*\((Disc|CD) ?\d+[^)]*\)', '') -replace '\s{2,}', ' ').Trim() })) {
+        $best = @($game.Group | Group-Object { [int]([regex]::Match($_.BaseName, '\((?:Disc|CD) ?(\d+)').Groups[1].Value) } |
+            Sort-Object { [int]$_.Name } |
+            ForEach-Object { $_.Group | Sort-Object { $rank[$_.Extension.ToLowerInvariant()] } | Select-Object -First 1 })
+        if ($best.Count -lt 2) { continue }
+        $m3u = Join-Path $Dir ($game.Name + '.m3u')
+        if (Test-Path -LiteralPath $m3u) {
+            $old = @(Get-Content -LiteralPath $m3u | Where-Object { $_.Trim() -ne '' -and -not $_.StartsWith('#') })
+            $stale = @($old | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Dir $_.Trim())) })
+            if ($stale.Count -eq 0) { continue }
+        }
+        [System.IO.File]::WriteAllLines($m3u, [string[]]@($best | ForEach-Object { $_.Name }), $utf8)
+        $made++
+    }
+    if ($made -gt 0) { Write-Host "Made $made .m3u playlist(s) for multi-disc games in $Dir" }
+    return $made
+}
+
+# =====================================================================
+# Compress: disc images -> CHD / RVZ / CSO (what EmuDeck's Compression Tool does)
+# =====================================================================
+$ChdConsoles = @('psx', 'ps2', 'saturn', 'saturnjp', 'segacd', 'megacd', 'megacdjp', 'dreamcast', 'pcenginecd', 'tg-cd',
+    'pcfx', 'neogeocd', 'neogeocdjp', '3do', 'cdimono1', 'amigacd32', 'cdtv')
+$RvzConsoles = @('gc', 'wii')
+$CsoConsoles = @('psp')
+
+function Get-CompressKind {
+    param([string]$Console)
+    if ($ChdConsoles -contains $Console) { return 'chd' }
+    if ($RvzConsoles -contains $Console) { return 'rvz' }
+    if ($CsoConsoles -contains $Console) { return 'cso' }
+    return $null
+}
+
+# EmuDeck's copy first, then one next to this script (for devices without EmuDeck), then PATH.
+function Find-Tool {
+    param([string]$Exe)
+    $places = @(
+        (Join-Path $env:APPDATA "EmuDeck\backend\tools\chdconv\$Exe"),
+        (Join-Path $env:APPDATA "EmuDeck\Emulators\Dolphin-x64\$Exe"),
+        (Join-Path $env:USERPROFILE "EmuDeck\EmulationStation-DE\Emulators\Dolphin-x64\$Exe"),
+        (Join-Path $Root $Exe)
+    )
+    foreach ($p in $places) { if (Test-Path -LiteralPath $p) { return $p } }
+    $cmd = Get-Command $Exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+# The other files a .cue / .gdi points at (its track files); they go when it goes.
+function Get-DiscParts {
+    param([System.IO.FileInfo]$File)
+    $parts = @()
+    foreach ($line in (Get-Content -LiteralPath $File.FullName)) {
+        $name = $null
+        if ($File.Extension -ieq '.cue' -and $line -match '^\s*FILE\s+(?:"([^"]+)"|(\S+))') { $name = $Matches[1] + $Matches[2] }
+        elseif ($File.Extension -ieq '.gdi' -and $line -match '^\s*\d+\s+\d+\s+\d+\s+\d+\s+(?:"([^"]+)"|(\S+))') { $name = $Matches[1] + $Matches[2] }
+        if ($name) {
+            $p = Join-Path $File.DirectoryName $name
+            if (Test-Path -LiteralPath $p) { $parts += $p }
+        }
+    }
+    return $parts
+}
+
+function Invoke-Compress {
+    param([string]$Console, [switch]$Yes)
+    Assert-ConsoleName $Console
+
+    $kind = Get-CompressKind $Console
+    if (-not $kind) { Write-Host "$Console has nothing to compress (only disc consoles: CHD, RVZ for GameCube/Wii, CSO for PSP)."; return }
+    $exts = @{ chd = @('.cue', '.gdi', '.iso'); rvz = @('.iso', '.gcm', '.wbfs'); cso = @('.iso') }[$kind]
+    $exe = @{ chd = 'chdman.exe'; rvz = 'DolphinTool.exe'; cso = 'ciso.exe' }[$kind]
+    $tool = Find-Tool $exe
+    if (-not $tool) { throw "Can't find $exe (it comes with EmuDeck). Install EmuDeck on this PC, or put $exe next to Clean-Roms.bat." }
+
+    # The clean set first; if that has none (already sent), EmuDeck's folder.
+    $dir = Join-Path (Join-Path $Root '_clean') $Console
+    $files = @()
+    if (Test-Path -LiteralPath $dir) { $files = @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $exts -contains $_.Extension.ToLowerInvariant() }) }
+    if ($files.Count -eq 0) {
+        $emu = Join-Path (Get-RomsDir) $Console
+        $there = @()
+        if (Test-Path -LiteralPath $emu) { $there = @(Get-ChildItem -LiteralPath $emu -File | Where-Object { $exts -contains $_.Extension.ToLowerInvariant() }) }
+        if ($there.Count -eq 0) {
+            Write-Host "Nothing to compress: no $($exts -join ' / ') files in the clean set or in EmuDeck's $Console folder."
+            if ((Test-Path -LiteralPath $dir) -and @(Get-ChildItem -LiteralPath $dir -File -Filter *.zip).Count -gt 0) {
+                Write-Host '(The clean set has zipped games: clean again with Unzip ON to compress them.)'
+            }
+            return
+        }
+        Write-Host "The clean set has nothing to compress, but EmuDeck's $Console folder has $($there.Count) disc images."
+        if (-not $Yes) {
+            $a = (Read-Host 'Compress those instead? (y/N)').Trim()
+            if ($a -notmatch '^[Yy]') { Write-Host 'Cancelled.'; return }
+        }
+        $dir = $emu; $files = $there
+    }
+
+    $sizes = @{}
+    foreach ($f in $files) {
+        $sizes[$f.FullName] = $f.Length
+        if ($f.Extension -in '.cue', '.gdi') { foreach ($p in (Get-DiscParts $f)) { $sizes[$f.FullName] += (Get-Item -LiteralPath $p).Length } }
+    }
+    $bytes = [long](($sizes.Values | Measure-Object -Sum).Sum)
+    $biggest = [long](($sizes.Values | Measure-Object -Maximum).Maximum)
+    $free = (New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($dir))).AvailableFreeSpace
+
+    Write-Host "Console:  $Console  ->  .$kind  (with $(Split-Path $tool -Leaf))"
+    Write-Host "Folder:   $dir"
+    Write-Host "Discs:    $($files.Count)  ($(Format-Size $bytes))"
+    Write-Host 'Each original is deleted right after its compressed copy is made. A failed one is left as it was.'
+    if ($free -lt $biggest) {
+        Write-Host "Only $(Format-Size $free) free on that drive; the biggest disc may need up to $(Format-Size $biggest) while it is being compressed." -ForegroundColor Yellow
+    }
+    Write-Host ''
+    if (-not $Yes) {
+        $a = (Read-Host 'Are you sure? (y/N)').Trim()
+        if ($a -notmatch '^[Yy]') { Write-Host 'Cancelled. Nothing was changed.'; return }
+    }
+
+    $ok = 0; $failed = @(); $before = [long]0; $after = [long]0; $i = 0
+    foreach ($f in $files) {
+        $i++
+        $out = Join-Path $f.DirectoryName ($f.BaseName + '.' + $kind)
+        Write-Host ''
+        Write-Host "[$i/$($files.Count)] $($f.Name)" -ForegroundColor Cyan
+        $parts = @()
+        if ($f.Extension -in '.cue', '.gdi') { $parts = @(Get-DiscParts $f) }
+        # The tools print progress on stderr; that is not an error (the exit code says how it went).
+        $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            if ($kind -eq 'chd') {
+                # PS2 .iso images are DVDs; everything else (and PS2 .cue games) is CD.
+                $how = $(if ($f.Extension -ieq '.iso' -and $Console -eq 'ps2') { 'createdvd' } else { 'createcd' })
+                & $tool $how -i $f.FullName -o $out -f
+            }
+            elseif ($kind -eq 'rvz') { & $tool convert -i $f.FullName -o $out -f rvz -b 131072 -c zstd -l 5 }
+            else { & $tool 9 $f.FullName $out }
+            $exit = $LASTEXITCODE
+        }
+        finally { $ErrorActionPreference = $eap }
+        if ($exit -eq 0 -and (Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 0) {
+            $before += $sizes[$f.FullName]; $after += (Get-Item -LiteralPath $out).Length
+            foreach ($p in $parts) { Remove-Item -LiteralPath $p -Force }
+            Remove-Item -LiteralPath $f.FullName -Force
+            $ok++
+        }
+        else {
+            if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
+            $failed += $f.Name
+            Write-Host "  failed (exit code $exit) - the original is untouched." -ForegroundColor Red
+        }
+    }
+
+    Write-Host ''
+    Write-Host '---------------------------------------------'
+    Write-Host "Compressed: $ok of $($files.Count)   $(Format-Size $before) -> $(Format-Size $after)   (saved $(Format-Size ($before - $after)))" -ForegroundColor Green
+    if ($failed.Count -gt 0) {
+        Write-Host "Failed ($($failed.Count)), left as they were:" -ForegroundColor Yellow
+        $failed | ForEach-Object { Write-Host "  $_" }
+    }
+    $null = Update-M3u $dir
+}
+
+# =====================================================================
 # Send to EmuDeck: move the clean set into EmuDeck's roms folder
 # =====================================================================
 function Invoke-SendToEmuDeck {
@@ -1858,7 +2189,8 @@ function Invoke-SendToEmuDeck {
     if ($skip.Count -gt 0) {
         Write-Host "$($skip.Count) skipped files are still in $from (delete them yourself if you don't need them)."
     }
-    Write-Host 'Tip: for disc consoles, run EmuDeck''s Compression Tool next.'
+    $null = Update-M3u $to
+    if (Get-CompressKind $Console) { Write-Host 'Tip: 4) Compress on the console''s menu shrinks disc games (it works on EmuDeck''s folder too).' }
     Request-ClearLeftovers $Console
 }
 
@@ -2814,7 +3146,9 @@ EVERYDAY USE
      every known game). Disc consoles (PS1, PS2, GameCube...) download by
      themselves; cartridge consoles open a No-Intro page where you click
      Prepare (or Request), then Download!! - the rest is automatic.
-  2. Press C and pick the console. Its menu shows "Games:" - the range you chose last
+  2. Press C and pick the console (the list shows how many files are in
+     the raw download, the clean set and EmuDeck, and whether the BIOS the
+     console needs is in Emulation\bios). Its menu shows "Games:" - the range you chose last
      time (regions, unlicensed, aftermarket, top N most popular). You set it
      on the settings screen of any action below; it is saved per console, so
      every action uses the same games without retyping.
@@ -2833,8 +3167,12 @@ EVERYDAY USE
                             link on its settings screen (disc consoles default
                             to move + unzip). Link saves space but skips games
                             whose download name differs from the official name.
-       4) Send to EmuDeck   moves the clean set into Emulation\roms\<console>
-       5) Clear leftovers   deletes the raw download and duplicates for good
+       4) Compress          disc games only: shrinks them to CHD (PS1, PS2,
+                            Saturn...), RVZ (GameCube, Wii) or CSO (PSP), with
+                            EmuDeck's own tools. Multi-disc games also get a
+                            .m3u playlist so the emulator can swap discs.
+       5) Send to EmuDeck   moves the clean set into Emulation\roms\<console>
+       6) Clear leftovers   deletes the raw download and duplicates for good
   Everything that changes or deletes files asks "Are you sure? (y/N)" first,
   and a clean warns you if it may not fit on the drive.
 
@@ -2846,7 +3184,7 @@ OTHER MENU OPTIONS
   D) Troubleshooting  consoles that are not ready yet, and why
 
 AFTER CLEANING
-  For disc games, run EmuDeck's Compression Tool to shrink them (CHD, RVZ...).
+  For disc games, 4) Compress shrinks them (or run EmuDeck's Compression Tool).
 
 NOT COVERED
   Arcade (MAME, FBNeo, Neo Geo...), old home computers (ZX Spectrum...),
@@ -2970,13 +3308,17 @@ function Start-ConsoleMenu {
         if ($torrent) { Write-Host "Torrent:     $(Split-Path $torrent -Leaf)" }
         else { Write-Host "Torrent:     none in $(Join-Path (Get-RomsDir) $Console)" }
         Write-Host "Raw folder:  $(Get-FileCount (Join-Path $Root $Console)) files     Clean set: $(Get-FileCount (Join-Path (Join-Path $Root '_clean') $Console)) files"
+        Write-BiosStatus $Console
+        $kind = Get-CompressKind $Console
         Write-Host ''
         Write-Host '  1) Get from torrent  Ticks these games in qBittorrent, downloads them, waits until they arrive,'
         Write-Host '                       then removes the torrent from qBittorrent''s list (the files stay).'
         Write-Host '  2) Preview           Checks these games against your files. Changes NOTHING.'
         Write-Host '  3) Clean             Makes the clean set (copy, move or link).'
-        Write-Host '  4) Send to EmuDeck   Moves the clean set into EmuDeck''s roms folder (skips games already there).'
-        Write-Host '  5) Clear leftovers   After sending: deletes the raw download and duplicates for good. Asks first.'
+        if ($kind) { Write-Host "  4) Compress          Shrinks the disc games to .$kind (like EmuDeck's Compression Tool). Asks first." }
+        else { Write-Host '  4) Compress          (not for this console: only disc games get compressed)' -ForegroundColor DarkGray }
+        Write-Host '  5) Send to EmuDeck   Moves the clean set into EmuDeck''s roms folder (skips games already there).'
+        Write-Host '  6) Clear leftovers   After sending: deletes the raw download and duplicates for good. Asks first.'
         Write-Host '  B) Back'
         Write-Host ''
         $a = (Read-Host 'Pick a number').Trim()
@@ -3008,6 +3350,10 @@ function Start-ConsoleMenu {
                     else {
                         Invoke-Clean @range -Mode $s.Mode -Extract:([bool]$s.Extract -and $s.Mode -ne 'link')
                         Write-Host ''
+                        if ($kind -and $s.Extract -and $s.Mode -ne 'link') {
+                            $squeeze = (Read-Host "Compress them to .$kind first (smaller, same games)? (y/N)").Trim()
+                            if ($squeeze -match '^[Yy]') { Write-Host ''; Invoke-Compress -Console $Console -Yes; Write-Host '' }
+                        }
                         $sendNow = (Read-Host 'Send these to EmuDeck''s roms folder now? (y/N)').Trim()
                         if ($sendNow -match '^[Yy]') { Write-Host ''; Invoke-SendToEmuDeck -Console $Console -Yes }
                     }
@@ -3016,10 +3362,11 @@ function Start-ConsoleMenu {
             catch { Write-Host ''; Write-Host "Problem: $($_.Exception.Message)" -ForegroundColor Red }
             Wait-Enter
         }
-        elseif ($a -in '4', '5') {
+        elseif ($a -in '4', '5', '6') {
             Show-Header
             try {
-                if ($a -eq '4') { Invoke-SendToEmuDeck -Console $Console }
+                if ($a -eq '4') { Invoke-Compress -Console $Console }
+                elseif ($a -eq '5') { Invoke-SendToEmuDeck -Console $Console }
                 else { Invoke-ClearLeftovers -Console $Console }
             }
             catch { Write-Host "Problem: $($_.Exception.Message)" -ForegroundColor Red }
@@ -3177,17 +3524,25 @@ function Start-ConsolePicker {
     param([string[]]$Consoles)
     while ($true) {
         Show-Header
-        Write-Host 'Which console?'
+        Write-Host 'Which console?             (files in: raw download / clean set / EmuDeck)'
         Write-Host ''
         if ($Consoles.Count -eq 0) {
             Write-Host '  (none yet - press G on the main menu to get DATs for your consoles)'
         }
+        $roms = Get-RomsDir
         for ($i = 0; $i -lt $Consoles.Count; $i++) {
-            $note = ''
-            if (-not (Test-Path -LiteralPath (Join-Path $Root $Consoles[$i]))) {
-                $note = '   [no raw download folder yet]'
+            $c = $Consoles[$i]
+            $raw = $(if (Test-Path -LiteralPath (Join-Path $Root $c)) { Get-FileCount (Join-Path $Root $c) } else { 'no folder' })
+            $clean = Get-FileCount (Join-Path (Join-Path $Root '_clean') $c)
+            # Games only: not the .torrent or the frontend's .txt notes.
+            $emu = 0
+            $emuDir = Join-Path $roms $c
+            if (Test-Path -LiteralPath $emuDir) {
+                try { $emu = @([System.IO.Directory]::EnumerateFiles($emuDir, '*', 'AllDirectories') | Where-Object { $_ -notmatch '\.(torrent|txt)$' }).Count } catch { }
             }
-            Write-Host ('  {0}) {1}{2}' -f ($i + 1), $Consoles[$i], $note)
+            $bios = Get-BiosSummary $c
+            $color = $(if ($bios -eq 'MISSING') { 'Yellow' } else { 'Gray' })
+            Write-Host ('  {0,2}) {1,-14} raw {2,-9} clean {3,-6} EmuDeck {4,-6} BIOS {5}' -f ($i + 1), $c, $raw, $clean, $emu, $bios) -ForegroundColor $color
         }
         Write-Host ''
         Write-Host '  B) Back'
@@ -3232,6 +3587,9 @@ elseif ($Console -and $FromTorrent) {
     $job = Invoke-TorrentPick -Console $Console -Region $Region -KeepUnlicensed:$KeepUnlicensed -KeepAftermarket:$KeepAftermarket `
         -Top $Top -Report:$Report -Yes:$Yes -Dat $Dat -Torrent $Torrent
     if ($job) { $null = Wait-ForTorrent $job }
+}
+elseif ($Console -and $Compress) {
+    Invoke-Compress -Console $Console -Yes:$Yes
 }
 elseif ($Console -and $Send) {
     Invoke-SendToEmuDeck -Console $Console -Yes:$Yes
