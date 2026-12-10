@@ -144,6 +144,11 @@ exit /b
   SHA-256 for it, runs it, and turns on qBittorrent's Web UI (localhost only)
   for Get from torrent. Asks before every step.
 
+.PARAMETER SelfTest
+  Check the rules that decide which games are kept (name tags, revisions,
+  regions, categories) against small made-up DATs. Changes nothing and needs
+  no ROMs, igir or internet. Run it after editing any rule.
+
 .PARAMETER GetDat
   Get or update this console's DAT: opens the right DAT-o-MATIC page, waits
   for your download, checks it is the right DAT and files it in _dats\<console>.
@@ -189,6 +194,7 @@ param(
     [switch]$Setup,
     [switch]$UpdateIgir,
     [switch]$Install,
+    [switch]$SelfTest,
     [switch]$MakePortable,
     [int]$Top,
 
@@ -570,11 +576,19 @@ function Get-NameRules {
         else { $nameParts += $r }
     }
 
+    # A junk word counts anywhere inside a tag: "(Wi-Fi Kiosk)", "(Auto Demo)",
+    # "(Possible Proto)", "(Kiosk, GameCube)". Re-release tags must start the tag.
+    $junkRegex = '\([^)]*\b(' + ($junkTags -join '|') + ')\b[^)]*\)|\[BIOS\]|\((' + ($rereleaseTags -join '|') + ')[^)]*\)'
+
     return [pscustomobject]@{
-        RereleaseRegex = '/\((' + ($rereleaseTags -join '|') + ')[^)]*\)/i'    # the form igir wants
+        # The same rule in the form igir wants (/regex/i). igir has its own
+        # --no-beta, --no-demo... flags, but they miss tags like Pirate, Wi-Fi
+        # Kiosk and Kiosk, GameCube, so igir is given this too: what the clean
+        # keeps then matches what Preview and the size estimate count.
+        ExcludeRegex   = "/$junkRegex/i"
         NameParts      = $nameParts
         RegionRegex    = '\([^)]*\b(' + ($nameParts -join '|') + ')\b[^)]*\)'
-        JunkRegex      = '\((' + ($junkTags -join '|') + ')\b[^)]*\)|\[BIOS\]|\((' + ($rereleaseTags -join '|') + ')[^)]*\)'
+        JunkRegex      = $junkRegex
         # Redump sorts discs into categories; these are dropped (demo discs,
         # magazine coverdiscs, apps, prototypes) even when the name has no tag.
         SkippedCategories = @('Demos', 'Applications', 'Preproduction', 'Coverdiscs')
@@ -758,11 +772,11 @@ function Invoke-Clean {
 
     # The name rules live in Get-NameRules (one place for every console).
     $rules = Get-NameRules -Region $Region -KeepUnlicensed:$KeepUnlicensed -KeepAftermarket:$KeepAftermarket
-    $rereleaseRegex = $rules.RereleaseRegex
+    $excludeRegex = $rules.ExcludeRegex
 
     $filters = @(
         '--filter-region', $regionList,
-        '--filter-regex-exclude', $rereleaseRegex,
+        '--filter-regex-exclude', $excludeRegex,
         '--no-bios', '--no-beta', '--no-demo', '--no-sample',
         '--no-prototype', '--no-debug', '--no-program', '--no-bad'
     )
@@ -3796,6 +3810,16 @@ function Invoke-MakePortable {
     if (-not (Test-Path -LiteralPath $igirExe)) { throw 'igir.exe is missing here. Use U) Update igir first.' }
     $zip = Join-Path $Root 'RomCleaner-portable.zip'
 
+    # Never ship a broken copy: it must parse, and the rules self-test must pass.
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput([System.IO.File]::ReadAllText($self), [ref]$null, [ref]$parseErrors)
+    if ($parseErrors.Count -gt 0) {
+        throw "This copy of the program has a syntax error (line $($parseErrors[0].Extent.StartLineNumber): $($parseErrors[0].Message)). No zip was made."
+    }
+    Write-Host 'Checking the rules before packing...'
+    if (-not (Invoke-SelfTest)) { throw 'The rules self-test failed (see above). No zip was made.' }
+    Write-Host ''
+
     $readme = @'
 # ROM Cleaner
 
@@ -4283,9 +4307,173 @@ function Start-ConsolePicker {
 }
 
 # =====================================================================
+# Self-test: the rules that decide which games are kept
+# =====================================================================
+# Checks the name rules, revision ranking and the "which games would be kept"
+# estimate against small made-up DATs, so a change to any of them that would
+# silently drop or keep the wrong games shows up here first.
+# Run it with: Clean-Roms.bat -SelfTest   (changes nothing, needs no ROMs or igir)
+function Invoke-SelfTest {
+    $script:stPass = 0; $script:stFail = 0
+    function Test-Case {
+        param([string]$What, $Got, $Want)
+        $g = ($Got -join ' | '); $w = ($Want -join ' | ')
+        if ($g -ceq $w) { $script:stPass++ }
+        else { $script:stFail++; Write-Host "  FAIL  $What" -ForegroundColor Red; Write-Host "        wanted: $w"; Write-Host "        got:    $g" }
+    }
+    function Test-Throws {
+        param([string]$What, [scriptblock]$Code)
+        $threw = $false
+        try { & $Code } catch { $threw = $true }
+        Test-Case $What $threw $true
+    }
+
+    Write-Host 'Self-test of the rules (no ROMs, igir or internet needed)'
+    Write-Host ''
+
+    # ---- revision ranking: newest wins, no tag is oldest
+    $rank = { param($tags) ,@(Get-RevisionRank $tags) }
+    Test-Case 'Rev 1 beats no revision'     ((Compare-Rank (& $rank @('Rev 1')) (& $rank @())) -gt 0) $true
+    Test-Case 'Rev 2 beats Rev 1'           ((Compare-Rank (& $rank @('Rev 2')) (& $rank @('Rev 1'))) -gt 0) $true
+    Test-Case 'Rev B beats Rev A'           ((Compare-Rank (& $rank @('Rev B')) (& $rank @('Rev A'))) -gt 0) $true
+    Test-Case 'Rev A beats no revision'     ((Compare-Rank (& $rank @('Rev A')) (& $rank @())) -gt 0) $true
+    Test-Case 'v1.10 beats v1.9 (numbers, not text)' ((Compare-Rank (& $rank @('v1.10')) (& $rank @('v1.9'))) -gt 0) $true
+    Test-Case 'v1.1 beats v1'               ((Compare-Rank (& $rank @('v1.1')) (& $rank @('v1'))) -gt 0) $true
+    Test-Case 'equal ranks tie'             (Compare-Rank (& $rank @('Rev 1')) (& $rank @('Rev 1'))) 0
+    Test-Case 'unrelated tags do not rank'  ((Compare-Rank (& $rank @('USA', 'En,Fr')) (& $rank @()))) 0
+
+    # ---- same-game key for DATs without parent/clone info (Redump)
+    Test-Case 'key: region and revision dropped'   (Get-TitleKey 'Crash Bandicoot (USA) (Rev 1)') 'Crash Bandicoot'
+    Test-Case 'key: USA and Europe are one game'   ((Get-TitleKey 'Tekken 3 (USA)') -ceq (Get-TitleKey 'Tekken 3 (Europe)')) $true
+    Test-Case 'key: language list dropped'         (Get-TitleKey 'Resident Evil 2 (Europe) (En,Fr,De)') 'Resident Evil 2'
+    Test-Case 'key: multi-region tag dropped'      (Get-TitleKey 'Foo (USA, Europe)') 'Foo'
+    Test-Case 'key: discs stay separate'           ((Get-TitleKey 'FF7 (USA) (Disc 1)') -ceq (Get-TitleKey 'FF7 (USA) (Disc 2)')) $false
+    Test-Case 'key: game modes stay separate'      ((Get-TitleKey 'GT2 (USA) (Arcade Mode)') -ceq (Get-TitleKey 'GT2 (USA) (Simulation Mode)')) $false
+    Test-Case 'key: Rev and Alt dropped'           (Get-TitleKey 'Foo (USA) (Alt 2)') 'Foo'
+
+    # ---- the junk rules
+    $r  = Get-NameRules
+    $rU = Get-NameRules -KeepUnlicensed -KeepAftermarket
+    foreach ($junk in 'Foo (USA) (Beta)', 'Foo (USA) (Beta 2)', 'Foo (USA) (Proto)', 'Foo (USA) (Proto 1)', 'Foo (USA) (Demo)',
+                      'Foo (USA) (Kiosk)', 'Foo (USA) (Sample)', 'Foo (USA) (Debug)', 'Foo (USA) (Unl)', 'Foo (USA) (Pirate)',
+                      'Foo (USA) (Aftermarket)', 'Foo (USA) (Switch Online)', 'Foo (USA) (Limited Run Games)',
+                      'Foo (USA) (Early Days Collection)', 'Foo (USA) (Test Program)', '[BIOS] Console (USA)') {
+        Test-Case "junk: $junk" ($junk -match $r.JunkRegex) $true
+    }
+    foreach ($fine in 'Beta Fish (USA)', 'Demolition Man (USA)', 'Kiosk Kid (USA)', 'Super Mario Advance 4 (USA) (Rev 1)',
+                      'Foo (USA) (En,Fr)', 'Foo (USA, Europe)', 'Samples of Doom (USA)', 'Test Drive (USA)', 'Debug Duck (USA)') {
+        Test-Case "kept: $fine" ($fine -match $r.JunkRegex) $false
+    }
+    # junk words inside longer tags (found in the real DATs: DS Wi-Fi distribution cards, SNES tech demos...)
+    foreach ($junk in 'Pichu Distribution (USA) (Wi-Fi Kiosk) (Save Data)', 'Pig Tails (USA) (Auto Demo)', 'DSP1 Tech Demo (World) (Tech Demo)',
+                      'Noughts & Crosses (USA) (Possible Proto) (Nintendo Gateway System)', 'Mario Pinball Land (USA) (Kiosk, GameCube)',
+                      'Foo (USA) (Pirate)', 'Foo (World) (Limited Run Games)', 'Foo (USA) (Rev 1) (Switch Online)') {
+        Test-Case "junk (inside a tag): $junk" ($junk -match $r.JunkRegex) $true
+    }
+    Test-Case 'igir gets the same rule as a /regex/i' ($r.ExcludeRegex -ceq "/$($r.JunkRegex)/i") $true
+    Test-Case 'junk: Unl kept when asked'       ('Foo (USA) (Unl)' -match $rU.JunkRegex) $false
+    Test-Case 'junk: Aftermarket kept when asked' ('Foo (USA) (Aftermarket)' -match $rU.JunkRegex) $false
+    Test-Case 'junk: Beta still junk with keeps' ('Foo (USA) (Beta)' -match $rU.JunkRegex) $true
+    Test-Case 'region names'  ((Get-NameRules -Region 'USA','EUR','JPN','WORLD').NameParts) @('USA', 'Europe', 'Japan', 'World')
+    Test-Case 'region regex matches a listed region'  ('Foo (Europe)' -match (Get-NameRules -Region 'USA','EUR').RegionRegex) $true
+    Test-Case 'region regex skips an unlisted region' ('Foo (Japan)' -match (Get-NameRules -Region 'USA','EUR').RegionRegex) $false
+
+    # ---- which games are kept, from small made-up DATs
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('romclean-selftest-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        # No-Intro style: has parent/clone info.
+        $nointro = @'
+<?xml version="1.0"?>
+<datafile>
+<game name="Alpha (USA)"><rom name="a.gba" size="100"/></game>
+<game name="Alpha (USA) (Rev 1)" cloneof="Alpha (USA)"><rom name="a1.gba" size="110"/></game>
+<game name="Alpha (Europe)" cloneof="Alpha (USA)"><rom name="ae.gba" size="100"/></game>
+<game name="Beta Fish (USA)"><rom name="b.gba" size="50"/></game>
+<game name="Gamma (USA) (Beta)"><rom name="g.gba" size="10"/></game>
+<game name="Delta (Japan)"><rom name="d.gba" size="20"/></game>
+<game name="Epsilon (World)"><rom name="e.gba" size="30"/></game>
+<game name="Zeta (World)"><rom name="zw.gba" size="40"/></game>
+<game name="Zeta (USA)" cloneof="Zeta (World)"><rom name="zu.gba" size="41"/></game>
+<game name="Eta (USA) (Unl)"><rom name="h.gba" size="60"/></game>
+<game name="Theta &amp; Co (USA)"><rom name="t.gba" size="70"/></game>
+<game name="Iota (USA) (Switch Online)"><rom name="i.gba" size="5"/></game>
+<game name="Kappa (USA)"><rom name="k1.gba" size="1"/><rom name="k2.gba" size="2"/></game>
+</datafile>
+'@
+        $dat1 = Join-Path $tmp 'nointro.dat'
+        [System.IO.File]::WriteAllText($dat1, $nointro)
+        $rules = Get-NameRules
+        $e = Get-DatEstimate -Dat $dat1 -RegionNames @('USA', 'World') -JunkRegex $rules.JunkRegex -Found @{}
+        Test-Case 'No-Intro: games in the DAT'  $e.GamesInDat 13
+        Test-Case 'No-Intro: kept games'        @($e.Chosen | ForEach-Object { $_.Name }) @('Alpha (USA) (Rev 1)', 'Beta Fish (USA)', 'Epsilon (World)', 'Kappa (USA)', 'Theta & Co (USA)', 'Zeta (USA)')
+        Test-Case 'No-Intro: kept size'         $e.RawBytes (110 + 50 + 30 + 3 + 70 + 41)
+        $eu = Get-NameRules -KeepUnlicensed
+        $e2 = Get-DatEstimate -Dat $dat1 -RegionNames @('USA', 'World') -JunkRegex $eu.JunkRegex -Found @{}
+        Test-Case 'No-Intro: unlicensed kept when asked' ($e2.Chosen | ForEach-Object { $_.Name }) -Want (@($e.Chosen | ForEach-Object { $_.Name }) + 'Eta (USA) (Unl)' | Sort-Object)
+        $e3 = Get-DatEstimate -Dat $dat1 -RegionNames @('Europe', 'USA') -JunkRegex $rules.JunkRegex -Found @{}
+        Test-Case 'No-Intro: region order decides (Europe first)' (@($e3.Chosen | Where-Object { $_.Name -like 'Alpha*' } | ForEach-Object { $_.Name })) 'Alpha (Europe)'
+        $have = @{ 'Epsilon (World)' = (Join-Path $tmp 'nothere.zip') }
+        $e4 = Get-DatEstimate -Dat $dat1 -RegionNames @('USA', 'World') -JunkRegex $rules.JunkRegex -Found $have
+        Test-Case 'No-Intro: owned games counted'  @($e4.HaveCount, $e4.NeedCount) @(1, 5)
+
+        # Redump style: no parent/clone info, categories.
+        $redump = @'
+<?xml version="1.0"?>
+<datafile>
+<game name="Game Y (USA)"><category>Games</category><rom name="y.bin" size="700"/></game>
+<game name="Game Y (USA) (Rev 1)"><category>Games</category><rom name="y1.bin" size="710"/></game>
+<game name="Game Y (Europe)"><category>Games</category><rom name="ye.bin" size="700"/></game>
+<game name="Game Z (USA) (Disc 1)"><category>Games</category><rom name="z1.bin" size="600"/></game>
+<game name="Game Z (USA) (Disc 2)"><category>Games</category><rom name="z2.bin" size="610"/></game>
+<game name="Racer (USA) (Arcade Mode)"><category>Games</category><rom name="r1.bin" size="300"/></game>
+<game name="Racer (USA) (Simulation Mode)"><category>Games</category><rom name="r2.bin" size="310"/></game>
+<game name="Sampler Disc (USA)"><category>Demos</category><rom name="s.bin" size="200"/></game>
+<game name="Magazine 12 (USA)"><category>Coverdiscs</category><rom name="m.bin" size="210"/></game>
+<game name="Utility Pack (USA)"><category>Applications</category><rom name="u.bin" size="220"/></game>
+<game name="Old Build (USA)"><category>Preproduction</category><rom name="o.bin" size="230"/></game>
+<game name="Moby (USA)"><category>Games</category><rom name="mo.bin" size="400"/></game>
+</datafile>
+'@
+        $dat2 = Join-Path $tmp 'redump.dat'
+        [System.IO.File]::WriteAllText($dat2, $redump)
+        $e5 = Get-DatEstimate -Dat $dat2 -RegionNames @('USA', 'World') -JunkRegex $rules.JunkRegex -Found @{}
+        Test-Case 'Redump: kept games' @($e5.Chosen | ForEach-Object { $_.Name }) @('Game Y (USA) (Rev 1)', 'Game Z (USA) (Disc 1)', 'Game Z (USA) (Disc 2)', 'Moby (USA)', 'Racer (USA) (Arcade Mode)', 'Racer (USA) (Simulation Mode)')
+        $skipped = Get-SkippedByCategory -Dat $dat2
+        Test-Case 'Redump: category-skipped names' @($skipped.Keys | Sort-Object) @('Magazine 12 (USA)', 'Old Build (USA)', 'Sampler Disc (USA)', 'Utility Pack (USA)')
+        Test-Case 'No-Intro: no categories to skip' (Get-SkippedByCategory -Dat $dat1).Count 0
+    }
+    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
+    # ---- small helpers
+    Test-Case 'simple name'  (Get-SimpleName 'Mega Man (USA)') 'megamanusa'
+    Test-Case 'simple name: Megaman = Mega Man' ((Get-SimpleName 'Megaman' -Title) -ceq (Get-SimpleName 'Mega Man (USA)' -Title)) $true
+    Test-Case 'loose title: scene name'  (Get-LooseTitle '3588 - Rhythm Heaven (US)(XenoPhobia)') 'rhythmheaven'
+    Test-Case 'loose title: DAT name'    (Get-LooseTitle 'Rhythm Heaven (USA)') 'rhythmheaven'
+    Test-Case 'size: bytes shown as KB'  (Format-Size 1500) '2 KB'
+    Test-Case 'size: MB'                 (Format-Size (5.5 * 1MB)) '5.5 MB'
+    Test-Case 'size: GB'                 (Format-Size (2 * 1GB)) '2.00 GB'
+    foreach ($bad in '', ' ', '.', '..', '..\x', 'a\b', 'a/b', '_clean', '.hidden', 'C:') {
+        Test-Throws "console name rejected: '$bad'" { Assert-ConsoleName $bad }.GetNewClosure()
+    }
+    foreach ($ok in 'gba', 'psx', 'sega32x', 'sg-1000', 'mame-advmame') {
+        $threw = $false; try { Assert-ConsoleName $ok } catch { $threw = $true }
+        Test-Case "console name accepted: $ok" $threw $false
+    }
+
+    Write-Host ''
+    if ($script:stFail -eq 0) { Write-Host "All $($script:stPass) checks passed." -ForegroundColor Green }
+    else { Write-Host "$($script:stFail) of $($script:stPass + $script:stFail) checks FAILED." -ForegroundColor Red }
+    return ($script:stFail -eq 0)
+}
+
+# =====================================================================
 # Go
 # =====================================================================
-if ($MakePortable) {
+if ($SelfTest) {
+    $null = Invoke-SelfTest
+}
+elseif ($MakePortable) {
     Invoke-MakePortable
 }
 elseif ($Setup) {
