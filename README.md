@@ -78,6 +78,36 @@ igir is by [emmercm](https://github.com/emmercm/igir).
 Not covered: arcade sets (MAME, FBNeo, Neo Geo...), old home computers, and
 things that are not ROM sets (Steam, ports...).
 
+## Intended use
+
+ROM Cleaner is for people who already have a large ROM library and want to choose
+which games go on a particular device, for example the 100 most popular games for
+each console, USA releases only, newest version of each. It was built with AI
+assistance, and the rules are tested against official DAT files.
+
+**We do not endorse or condone piracy.** This project contains no ROMs, BIOS
+files, DATs or torrents, and it does not link to any. You are responsible for
+owning the games you work with and for following the copyright law where you
+live. Laws on backups of games you own differ between countries, so check yours.
+
+How it fits together:
+
+- **DATs** (the official lists of known games) come from preservation projects:
+  [No-Intro](https://datomatic.no-intro.org) and [Redump](http://redump.org).
+- **Popularity** ranking uses public community ratings from
+  [LaunchBox](https://gamesdb.launchbox-app.com).
+- **Matching** is done by [igir](https://igir.io).
+- **Get from torrent** is an optional step. It drives
+  [qBittorrent](https://www.qbittorrent.org) on your own PC with a `.torrent`
+  file that you supply, so that only the games you picked are downloaded. ROM
+  Cleaner does not provide, search for or recommend torrents. If you don't use
+  that step, nothing is downloaded except the tools themselves (igir, EmuDeck,
+  qBittorrent) and DATs, each only when you ask.
+- **EmuDeck** is where the clean set ends up.
+
+This is a personal tool shared as-is, with no warranty, under the
+[MIT license](LICENSE). It isn't affiliated with or endorsed by any of the
+projects above.
 ## Building `RomCleaner.exe`
 
 `RomCleaner.exe` is a small host (about 300 KB) that carries the two scripts
