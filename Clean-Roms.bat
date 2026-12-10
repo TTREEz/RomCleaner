@@ -254,6 +254,25 @@ function Save-ConsoleSettings {
     Save-Settings @{ Consoles = $consoles }
 }
 
+# Messages that point at something to press say "press G on the main menu" in the
+# terminal and "use the Get / update DAT button" in the window. The window
+# (RomCleaner-GUI.ps1) sets $FrontEnd to 'window'.
+$FrontEnd = 'terminal'
+function Get-Hint {
+    param([ValidateSet('getdat', 'igir', 'setup', 'install', 'compress', 'stop')][string]$Name, [switch]$Capital)
+    $words = @{
+        getdat   = @('press G on the main menu', 'use the Get / update DAT button')
+        igir     = @('press U on the main menu', 'use the Update igir button')
+        setup    = @('press S on the main menu', 'use the Setup button')
+        install  = @('press I on the main menu', 'use the Install EmuDeck / qBittorrent button')
+        compress = @('pick 4) Compress on the console''s menu', 'use the Compress button')
+        stop     = @('press Esc', 'click Stop')
+    }
+    $text = $words[$Name][$(if ($FrontEnd -eq 'window') { 1 } else { 0 })]
+    if ($Capital) { $text = $text.Substring(0, 1).ToUpper() + $text.Substring(1) }
+    return $text
+}
+
 # One line describing a console's range, for menus.
 function Format-Range {
     param($S)
@@ -750,7 +769,7 @@ function Invoke-Clean {
             Write-Host 'Note: Redump DATs have no parent/clone info; igir works out which discs are the same game from their names.'
         }
         else {
-            Write-Warning 'This DAT has no parent/clone info, so igir has to guess which releases are the same game. For No-Intro consoles, get the P/C XML version instead (G on the main menu).'
+            Write-Warning "This DAT has no parent/clone info, so igir has to guess which releases are the same game. For No-Intro consoles, get the P/C XML version instead ($(Get-Hint getdat))."
         }
     }
 
@@ -1468,7 +1487,7 @@ function Wait-ForDownload {
             $Steps | ForEach-Object { Write-Host "  $_" }
             Write-Host ''
             Write-Host "Waiting for it to land in $downloads ..."
-            Write-Host '(press Esc to stop waiting)'
+            Write-Host "($(Get-Hint stop) to stop waiting)"
             Start-Process $Url
             $opened = $true
         }
@@ -2379,7 +2398,7 @@ function Invoke-CheckRoms {
     # 3. Recognise every game against the DAT: by name, else by content.
     $dat = Get-ConsoleDat $Console
     $known = @(); $renamed = @(); $unknown = @()
-    if (-not $dat) { Write-Host "No DAT for $Console, so games can't be recognised (G on the main menu gets one)." -ForegroundColor DarkGray; Write-Host '' }
+    if (-not $dat) { Write-Host "No DAT for $Console, so games can't be recognised ($(Get-Hint getdat) to get one)." -ForegroundColor DarkGray; Write-Host '' }
     else {
         $ix = Get-DatIndex $dat
         # Compressed images (.chd, .rvz...) don't keep the DAT's CRCs: by name only.
@@ -2442,7 +2461,7 @@ function Invoke-CheckRoms {
     if ($kind) {
         $exts = @{ chd = @('.cue', '.gdi', '.iso'); rvz = @('.iso', '.gcm', '.wbfs'); cso = @('.iso') }[$kind]
         $big = @($games | Where-Object { $exts -contains $_.Extension.ToLowerInvariant() -and $_.DirectoryName -eq $dir })
-        if ($big.Count -gt 0) { Write-Host "$($big.Count) disc images could be compressed to .$kind (4) Compress on the console's menu)." -ForegroundColor Cyan; Write-Host '' }
+        if ($big.Count -gt 0) { Write-Host "$($big.Count) disc images could be compressed to .$kind - $(Get-Hint compress)." -ForegroundColor Cyan; Write-Host '' }
     }
 
     Write-Host "Checked: $($games.Count) games$(if ($dat) { ", $($known.Count) recognised" })." -ForegroundColor Green
@@ -2498,13 +2517,13 @@ function Invoke-Doctor {
     if (-not (Test-Path -LiteralPath $igirExe)) { $cmd = Get-Command igir -ErrorAction SilentlyContinue; if ($cmd) { $igirExe = $cmd.Source } }
     $ver = Get-IgirVersion $igirExe
     if ($ver) { Write-Check $true 'igir' "v$ver  ($igirExe)" }
-    else { Write-Check $false 'igir' 'not found - U on the main menu downloads it' }
+    else { Write-Check $false 'igir' "not found - $(Get-Hint igir) to download it" }
     $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
     Write-Check (Test-Path -LiteralPath $tar) 'tar (big .7z/.rar)' $(if (Test-Path -LiteralPath $tar) { $tar } else { 'missing (Windows 10 1803+ has it); big multi-game .7z/.rar archives cannot be unpacked' }) -Warn
 
     $roms = Get-RomsDir
     if (Test-Path -LiteralPath $roms) { Write-Check $true 'EmuDeck roms folder' "$roms ($(@(Get-ChildItem -LiteralPath $roms -Directory).Count) console folders)" }
-    else { Write-Check $false 'EmuDeck roms folder' "$roms is not there - S on the main menu runs setup" }
+    else { Write-Check $false 'EmuDeck roms folder' "$roms is not there - $(Get-Hint setup) to run setup" }
     $bios = Get-BiosDir
     Write-Check (Test-Path -LiteralPath $bios) 'EmuDeck bios folder' $(if (Test-Path -LiteralPath $bios) { $bios } else { "$bios is not there (BIOS checks will say missing)" }) -Warn
 
@@ -2515,12 +2534,12 @@ function Invoke-Doctor {
 
     # qBittorrent, for Get from torrent.
     $ini = Join-Path $env:APPDATA 'qBittorrent\qBittorrent.ini'
-    if (-not (Test-Path -LiteralPath $ini)) { Write-Check $false 'qBittorrent' 'not installed (only needed for Get from torrent; I on the main menu installs it)' -Warn }
+    if (-not (Test-Path -LiteralPath $ini)) { Write-Check $false 'qBittorrent' "not installed (only needed for Get from torrent; $(Get-Hint install) to install it)" -Warn }
     else {
         $iniText = Get-Content -LiteralPath $ini -Raw
         $webOn = $iniText -match '(?m)^WebUI\\Enabled=true'
         $noAuth = $iniText -match '(?m)^WebUI\\LocalHostAuth=false'
-        if (-not $webOn -or -not $noAuth) { Write-Check $false 'qBittorrent Web UI' "$QbitHowTo (Or press I on the main menu and it does it for you.)" }
+        if (-not $webOn -or -not $noAuth) { Write-Check $false 'qBittorrent Web UI' "$QbitHowTo (Or $(Get-Hint install) and it does it for you.)" }
         elseif (-not (Get-Process qbittorrent -ErrorAction SilentlyContinue)) { Write-Check $true 'qBittorrent Web UI' 'set up right (qBittorrent is closed now; Get from torrent needs it open)' }
         else {
             try { $null = Connect-Qbit; Write-Check $true 'qBittorrent Web UI' "answering at $($script:Qbit.Base)" }
@@ -2546,17 +2565,17 @@ function Invoke-Doctor {
         foreach ($c in @(Get-ChildItem -LiteralPath $datsRoot -Directory | Sort-Object Name | ForEach-Object { $_.Name })) {
             $any = $true
             $d = Get-ConsoleDat $c
-            if (-not $d) { Write-Check $false $c 'folder but no .dat/.xml in it (D on the main menu)'; continue }
+            if (-not $d) { Write-Check $false $c "folder but no .dat/.xml in it ($(Get-Hint getdat))"; continue }
             # The date the DAT was made is in its name: (20261006-003425) or (2026-06-15 03-41-38).
             $leaf = Split-Path $d -Leaf
             $made = (Get-Item -LiteralPath $d).LastWriteTime
             $m = [regex]::Match($leaf, '\((\d{4})-?(\d{2})-?(\d{2})[ -]\d')
             if ($m.Success) { $made = Get-Date -Year ([int]$m.Groups[1].Value) -Month ([int]$m.Groups[2].Value) -Day ([int]$m.Groups[3].Value) }
             $age = [int]((Get-Date) - $made).TotalDays
-            Write-Check ($age -le 180) $c "made $($made.ToString('yyyy-MM-dd')) ($age days)  $leaf$(if ($age -gt 180) { ' - G on the main menu gets a newer one' })" -Warn
+            Write-Check ($age -le 180) $c "made $($made.ToString('yyyy-MM-dd')) ($age days)  $leaf$(if ($age -gt 180) { " - $(Get-Hint getdat) for a newer one" })" -Warn
         }
     }
-    if (-not $any) { Write-Check $false 'DATs' 'none yet - G on the main menu' }
+    if (-not $any) { Write-Check $false 'DATs' "none yet - $(Get-Hint getdat)" }
     if (Test-Path -LiteralPath $RatingsFile) {
         $age = ((Get-Date) - (Get-Item -LiteralPath $RatingsFile).LastWriteTime).Days
         Write-Check ($age -le 180) 'Popularity ratings' "$age days old (LaunchBox; refreshed when you use Keep only the most popular)" -Warn
@@ -2730,7 +2749,7 @@ function Invoke-SendToEmuDeck {
         Write-Host "$($skip.Count) skipped files are still in $from (delete them yourself if you don't need them)."
     }
     $null = Update-M3u $to
-    if (Get-CompressKind $Console) { Write-Host 'Tip: 4) Compress on the console''s menu shrinks disc games (it works on EmuDeck''s folder too).' }
+    if (Get-CompressKind $Console) { Write-Host "Tip: $(Get-Hint compress) to shrink disc games (it works on EmuDeck's folder too)." }
     if (-not $NoClearPrompt) { Request-ClearLeftovers $Console }
 }
 
@@ -2780,7 +2799,7 @@ function Invoke-Setup {
     else {
         Write-Host "No roms folder found in $parent."
         if (-not (Get-InstalledApp '^EmuDeck')) {
-            Write-Host 'EmuDeck does not seem to be installed on this PC. Cancel here, then press I on the main menu to install it.' -ForegroundColor Yellow
+            Write-Host "EmuDeck does not seem to be installed on this PC. Cancel here, then $(Get-Hint install) to install it." -ForegroundColor Yellow
         }
     }
     if (-not $roms) {
@@ -2805,7 +2824,7 @@ function Invoke-Setup {
     Write-Host 'Put each raw download in the folder with the same name as its EmuDeck folder (for example gba).'
     if (-not (Test-Path -LiteralPath (Join-Path $Root 'igir.exe'))) {
         Write-Host ''
-        Write-Host 'igir.exe is missing from this folder. Use U) Update igir on the main menu to download it.' -ForegroundColor Yellow
+        Write-Host "igir.exe is missing from this folder. $(Get-Hint igir -Capital) to download it." -ForegroundColor Yellow
     }
 }
 
@@ -2989,7 +3008,7 @@ function Invoke-InstallTools {
                 Write-Host ''
                 Write-Host 'Next: open EmuDeck and go through its own setup (pick where Emulation lives).' -ForegroundColor Cyan
                 Write-Host 'Then put this RomCleaner folder inside that Emulation folder, next to "roms",'
-                Write-Host 'and press S on the main menu so ROM Cleaner finds it.'
+                Write-Host "and $(Get-Hint setup) so ROM Cleaner finds it."
             }
         }
     }
@@ -3578,7 +3597,7 @@ function Wait-ForTorrent {
     $want = @{}; foreach ($i in $Job.Ids) { $want[[int]$i] = $true }
     Write-Host ''
     Write-Host "Waiting for $n files to arrive in $($Job.SavePath)"
-    Write-Host '(press Esc to stop waiting - qBittorrent keeps downloading either way)'
+    Write-Host "($(Get-Hint stop) to stop waiting - qBittorrent keeps downloading either way)"
     Clear-KeyBuffer
     $fails = 0
     $width = 78
@@ -3655,7 +3674,7 @@ function Invoke-TorrentPick {
     $rawDir = Join-Path $Root $Console
 
     if (-not $Dat) { $Dat = Get-ConsoleDat $Console }
-    if (-not $Dat -or -not (Test-Path -LiteralPath $Dat)) { throw "No DAT for $Console yet. Press G on the main menu to get one." }
+    if (-not $Dat -or -not (Test-Path -LiteralPath $Dat)) { throw "No DAT for $Console yet. $(Get-Hint getdat -Capital) to get one." }
     if (-not $Torrent) { $Torrent = Find-ConsoleTorrent $Console }
     if (-not $Torrent) { throw "No .torrent in $(Join-Path (Get-RomsDir) $Console). Put the console's torrent there (or pass -Torrent)." }
     $null = Connect-Qbit   # fail now, before the slow part, if the Web UI is off
@@ -3815,7 +3834,7 @@ function Invoke-MakePortable {
     $self = $env:RC_SELF
     if (-not $self) { $self = Join-Path $Root 'Clean-Roms.bat' }
     $igirExe = Join-Path $Root 'igir.exe'
-    if (-not (Test-Path -LiteralPath $igirExe)) { throw 'igir.exe is missing here. Use U) Update igir first.' }
+    if (-not (Test-Path -LiteralPath $igirExe)) { throw "igir.exe is missing here. $(Get-Hint igir -Capital) first." }
     $zip = Join-Path $Root 'RomCleaner-portable.zip'
 
     # Never ship a broken copy: it must parse, and the rules self-test must pass.
@@ -4458,6 +4477,20 @@ function Invoke-SelfTest {
     }
     finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 
+    # ---- messages that point at a key or a button
+    $keepFront = $FrontEnd
+    $FrontEnd = 'terminal'
+    Test-Case 'hint (terminal): DAT'   (Get-Hint getdat) 'press G on the main menu'
+    Test-Case 'hint (terminal): capital' (Get-Hint igir -Capital) 'Press U on the main menu'
+    Test-Case 'hint (terminal): stop'  (Get-Hint stop) 'press Esc'
+    $FrontEnd = 'window'
+    Test-Case 'hint (window): DAT'     (Get-Hint getdat) 'use the Get / update DAT button'
+    Test-Case 'hint (window): capital' (Get-Hint igir -Capital) 'Use the Update igir button'
+    Test-Case 'hint (window): stop'    (Get-Hint stop) 'click Stop'
+    foreach ($n in 'getdat', 'igir', 'setup', 'install', 'compress', 'stop') {
+        Test-Case "hint (window) has no key or menu wording: $n" ((Get-Hint $n) -cmatch '\bmenu\b|\bpress\b|\b[A-Z] on\b') $false
+    }
+    $FrontEnd = $keepFront
     # ---- small helpers
     Test-Case 'simple name'  (Get-SimpleName 'Mega Man (USA)') 'megamanusa'
     Test-Case 'simple name: Megaman = Mega Man' ((Get-SimpleName 'Megaman' -Title) -ceq (Get-SimpleName 'Mega Man (USA)' -Title)) $true

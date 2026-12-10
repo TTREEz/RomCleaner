@@ -43,6 +43,7 @@ $coreText = [System.IO.File]::ReadAllText($corePath)
 # Careful: this defines variables named like the program's options ($Console,
 # $Region, $Mode, $Top, $Report...), so this file never uses those names.
 . ([scriptblock]::Create($coreText)) -Root $Root -Library
+$FrontEnd = 'window'   # messages say "use the Update igir button" instead of "press U on the main menu"
 
 # Dark title bar on Windows 10/11.
 Add-Type -Namespace RcNative -Name Dwm -MemberDefinition '[System.Runtime.InteropServices.DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(System.IntPtr hwnd, int attr, ref int val, int size);' -ErrorAction SilentlyContinue
@@ -529,7 +530,8 @@ function Get-Answer {
             $null = Show-Dialog -Message ($Prompt -replace '^\s*Press Enter', 'Click OK') -Buttons @('OK') -Default 'OK'
             return ''
         }
-        $r = Show-Dialog -Message $Prompt -Buttons @('Cancel', 'OK') -Default 'OK' -AskText
+        $wording = $Prompt -replace '\(or press Enter to ([^)]*)\)', '(or leave it empty to $1)' -replace 'press Enter', 'leave it empty'
+        $r = Show-Dialog -Message $wording -Buttons @('Cancel', 'OK') -Default 'OK' -AskText
         if ($r.Button -eq 'OK') { return $r.Text }
         return ''
     }
@@ -560,6 +562,7 @@ function Read-Host {
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }   # igir prints UTF-8
 
 . ([scriptblock]::Create($CoreText)) -Root $Root -Library
+$FrontEnd = 'window'
 
 # Things that only make sense in a console window.
 function Clear-Host {}
@@ -680,6 +683,7 @@ function Stop-GuiAction {
 $rowsScript = @'
 param($CoreText, $Root)
 . ([scriptblock]::Create($CoreText)) -Root $Root -Library
+$FrontEnd = 'window'
 $datsRoot = Join-Path $Root '_dats'
 if (-not (Test-Path -LiteralPath $datsRoot)) { return }
 $roms = Get-RomsDir

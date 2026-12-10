@@ -92,7 +92,7 @@ self-test fails.
 Clean-Roms.bat -SelfTest
 ```
 
-Runs 86 checks on the name rules, revision ranking and the "which games would
+Runs 98 checks on the name rules, revision ranking and the "which games would
 be kept" logic against small made-up DATs. It needs no ROMs, igir or internet.
 Run it after editing any rule.
 
@@ -104,3 +104,7 @@ Run it after editing any rule.
 - Modern re-releases (Switch Online, Limited Run, Early Days) are skipped on
   purpose. A game whose only release is one of those (for example Star Fox 2
   as a Classic Mini game) is kept.
+
+## License
+
+[MIT](LICENSE). igir, which this program downloads and runs, is also MIT-licensed.
