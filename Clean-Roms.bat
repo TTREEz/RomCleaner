@@ -783,7 +783,7 @@ function Invoke-Clean {
             $Igir = 'igir'
         }
         else {
-            throw "Can't find igir. Put igir.exe in $Root"
+            throw "Can't find igir. $(Get-Hint igir -Capital) to download it (or put igir.exe in $Root)."
         }
     }
 
@@ -3833,8 +3833,6 @@ function Invoke-TorrentPick {
 function Invoke-MakePortable {
     $self = $env:RC_SELF
     if (-not $self) { $self = Join-Path $Root 'Clean-Roms.bat' }
-    $igirExe = Join-Path $Root 'igir.exe'
-    if (-not (Test-Path -LiteralPath $igirExe)) { throw "igir.exe is missing here. $(Get-Hint igir -Capital) first." }
     $zip = Join-Path $Root 'RomCleaner-portable.zip'
 
     # Never ship a broken copy: it must parse, and the rules self-test must pass.
@@ -3860,7 +3858,7 @@ puts it straight into EmuDeck. Windows only.
 | --- | --- |
 | `Clean-Roms.bat` | The whole program, in a terminal window. Double-click it. |
 | `RomCleaner.bat` | The same program in a window with buttons (needs `RomCleaner-GUI.ps1` next to it), if it is in the zip. |
-| `igir.exe` | The tool that does the actual matching (from [igir.io](https://igir.io)). |
+| `igir.exe` | Not in the zip. The program offers to download it the first time you run it, from [igir](https://igir.io)'s official GitHub releases (checked against GitHub's SHA-256). |
 
 ## Setup (once per device)
 
@@ -3879,7 +3877,8 @@ puts it straight into EmuDeck. Windows only.
 
 3. **Double-click `Clean-Roms.bat`.** The first time, it finds the roms folder,
    asks you to confirm, and makes one empty folder here for each console (same
-   names as in `roms`, e.g. `gba`, `snes`, `psx`).
+   names as in `roms`, e.g. `gba`, `snes`, `psx`). It then asks before
+   downloading igir.
 
 If you later move things or the drive letter changes, setup runs again by
 itself.
@@ -3977,14 +3976,14 @@ things that are not ROM sets (Steam, ports...).
             $src = Join-Path $Root $extra
             if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $pack }
         }
-        Copy-Item -LiteralPath $igirExe -Destination $pack
         [System.IO.File]::WriteAllText((Join-Path $pack 'README.md'), ($readme -replace "\r?\n", "`r`n"))
         Compress-Archive -LiteralPath $pack -DestinationPath $zip -Force
     }
     finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 
     Write-Host "Made $zip  ($(Format-Size (Get-Item -LiteralPath $zip).Length))" -ForegroundColor Green
-    Write-Host 'Inside: RomCleaner\Clean-Roms.bat, igir.exe, README.md, and the window version (RomCleaner.bat) if it is here (nothing from this PC).'
+    Write-Host 'Inside: RomCleaner\Clean-Roms.bat, README.md, and the window version (RomCleaner.bat) if it is here (nothing from this PC).'
+    Write-Host 'igir is not in the zip: the program downloads it the first time it runs.'
     Write-Host 'Unzip it into another device''s EmuDeck Emulation folder and double-click Clean-Roms.bat.'
 }
 
@@ -4165,6 +4164,15 @@ function Start-Menu {
         }
         Write-Host ''
         try { Invoke-Setup } catch { Write-Host "Problem: $($_.Exception.Message)" -ForegroundColor Red }
+        Write-Host ''
+        Read-Host 'Press Enter to continue' | Out-Null
+    }
+    # igir does the matching and is not shipped with the program: fetch it on first run.
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'igir.exe')) -and -not (Get-Command igir -ErrorAction SilentlyContinue)) {
+        Show-Header
+        Write-Host 'igir, the tool that does the matching, is not in this folder yet.' -ForegroundColor Cyan
+        Write-Host ''
+        try { Invoke-UpdateIgir } catch { Write-Host "Problem: $($_.Exception.Message)" -ForegroundColor Red }
         Write-Host ''
         Read-Host 'Press Enter to continue' | Out-Null
     }
