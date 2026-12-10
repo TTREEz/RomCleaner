@@ -28,6 +28,8 @@ $out = (& cmd /c "`"$(Join-Path $root 'Clean-Roms.bat')`" -SelfTest < NUL" 2>&1)
 if ($out -notmatch 'All \d+ checks passed') { throw "The rules self-test failed:`n$out" }
 Write-Host ($out -split "`n" | Where-Object { $_ -match 'checks passed' })
 
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 $ico = Join-Path $here 'RomCleaner.ico'
 $exe = Join-Path $OutDir 'RomCleaner.exe'
 $cscArgs = @(

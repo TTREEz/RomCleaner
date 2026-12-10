@@ -1,0 +1,81 @@
+name: Release
+
+# Builds RomCleaner.exe and the portable zip on GitHub's own runner, so a signed
+# build can be traced back to this repository and commit (SignPath's origin
+# verification needs that). Push a tag like v1.0.0 to make a release.
+#
+# Signing is off until the repository variable SIGNPATH_ORGANIZATION_ID is set
+# (Settings > Secrets and variables > Actions > Variables). Without it the
+# release carries the unsigned .exe. See CODE_SIGNING_POLICY.md.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Build-Exe.ps1 checks both scripts parse and the rules self-test passes first.
+      - name: Build RomCleaner.exe
+        shell: powershell
+        run: ./build/Build-Exe.ps1 -OutDir dist
+
+      - name: Build the portable zip
+        shell: cmd
+        run: |
+          call .\Clean-Roms.bat -MakePortable < NUL
+          move RomCleaner-portable.zip dist\
+
+      - name: Upload the unsigned exe
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: RomCleaner-unsigned
+          path: dist/RomCleaner.exe
+
+      # --- signing through SignPath (free for open source) ---------------------
+      # Check the input names against SignPath's current GitHub Actions docs when
+      # you have your organization id and project slug.
+      - name: Sign RomCleaner.exe with SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Use the signed exe
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: powershell
+        run: Copy-Item signed\RomCleaner.exe dist\RomCleaner.exe -Force
+
+      - name: Checksums
+        shell: powershell
+        run: |
+          Get-ChildItem dist -File | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content dist\SHA256SUMS.txt -Encoding ascii
+
+      - name: Keep the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: RomCleaner-release-files
+          path: dist/*
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/RomCleaner.exe dist/RomCleaner-portable.zip dist/SHA256SUMS.txt --generate-notes --title "ROM Cleaner ${{ github.ref_name }}"

@@ -86,6 +86,10 @@ powershell -ExecutionPolicy Bypass -File build\Build-Exe.ps1
 The build refuses to run if either script has a syntax error or the rules
 self-test fails.
 
+## Releases and signing
+
+Releases are built by GitHub Actions from this repository (.github/workflows/release.yml) and list a SHA-256 for every file. Code signing is described in [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
+
 ## Checking the rules
 
 ```powershell
