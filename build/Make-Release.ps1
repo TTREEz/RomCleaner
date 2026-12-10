@@ -1,4 +1,4 @@
-﻿<#
+<#
   Makes the files for a GitHub release in dist\ :
 
     RomCleaner.exe           the window version, one file
@@ -33,9 +33,11 @@ if (-not (Test-Path -LiteralPath $zip)) { throw 'The portable zip was not made.'
 Move-Item -LiteralPath $zip -Destination $dist
 Copy-Item -LiteralPath (Join-Path $root 'Clean-Roms.bat') -Destination $dist
 
-Get-ChildItem -LiteralPath $dist -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object Name | ForEach-Object {
+# LF line endings, so `sha256sum -c SHA256SUMS.txt` also works on Linux/macOS.
+$sums = Get-ChildItem -LiteralPath $dist -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object Name | ForEach-Object {
     '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
-} | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ASCII
+}
+[IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), (($sums -join "`n") + "`n"), [Text.Encoding]::ASCII)
 
 Write-Host ''
 Write-Host "Release files for v$version in $dist :" -ForegroundColor Green
