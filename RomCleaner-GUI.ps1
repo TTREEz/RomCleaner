@@ -426,6 +426,7 @@ $dialogXaml = @'
 '@
 
 $window = [System.Windows.Markup.XamlReader]::Parse($windowXaml)
+$window.Title = "ROM Cleaner $AppVersion"
 Set-DarkTitleBar $window
 $names = 'ConsoleList', 'AddConsole', 'BtnDoctor', 'BtnSetup', 'BtnInstall', 'BtnIgir', 'ConsoleTitle', 'Chips', 'BtnOpen', 'BtnDat',
     'Reg1', 'Reg2', 'Reg3', 'Reg4', 'ChkUnl', 'ChkAft', 'TxtTop', 'ModeCopy', 'ModeMove', 'ModeLink', 'ChkExtract', 'ChkReport',

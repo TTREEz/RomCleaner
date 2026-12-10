@@ -10,35 +10,41 @@ renamed or trimmed one. It never guesses from file names alone.
 
 ![ROM Cleaner window](docs/screenshot.png)
 
-## Two ways to run it
+## Download
 
-| | What you get |
+Get these from the [latest release](../../releases/latest). You only need **one**
+of the first three; they all do the same job and share the same saved settings.
+
+| File | What it is |
 | --- | --- |
-| **`RomCleaner.bat`** (or `RomCleaner.exe`) | A window with buttons: a console list with file counts, the settings for each console, the steps in order, and an Activity log. Questions ("Are you sure?") come up as dialogs. |
-| **`Clean-Roms.bat`** | The same program as a numbered menu in a terminal. One file, nothing to install. |
+| **`RomCleaner.exe`** | The window version: a console list with file counts, the settings for each console, the steps in order and an Activity log. One file, double-click it. |
+| **`Clean-Roms.bat`** | The lightweight terminal version: the same program as a numbered menu. One text file you can read. |
+| **`RomCleaner-portable.zip`** | Both as plain scripts (`RomCleaner.bat` opens the window version, `Clean-Roms.bat` the terminal one). Pick this if you would rather not run an `.exe`. |
+| `SHA256SUMS.txt` | Checksums to check your download against. |
 
-Both run the same code and share the same saved settings. The window version
-just calls the terminal version's functions, so the rules exist in one place.
+The `.exe` is not code-signed, so Windows SmartScreen may say "Windows protected
+your PC" the first time. Click **More info**, then **Run anyway**, or use the
+zip or the `.bat`, which are just scripts. The window version only calls the
+terminal version's functions, so the rules exist in one place.
 
 ## Setup
 
-1. Download this folder and put it **inside your EmuDeck `Emulation` folder**,
-   next to `roms`:
+1. Put the file(s) in a folder **inside your EmuDeck `Emulation` folder**, next
+   to `roms`:
 
    ```text
    Emulation\roms
    Emulation\RomCleaner   <- this folder
    ```
 
-2. Double-click `RomCleaner.bat` (or `Clean-Roms.bat`). The first time it finds
-   the `roms` folder, asks you to confirm, and makes one folder here per console.
-   The window version also offers to download **igir** if it is missing (the
-   terminal version does it with `U`). It comes from igir's official GitHub
-   releases and is checked against GitHub's SHA-256.
+2. Double-click it. The first time it finds the `roms` folder, asks you to
+   confirm, and makes one folder here per console. It then offers to download
+   **igir**, the tool that does the matching, from igir's official GitHub
+   releases (checked against GitHub's SHA-256); nothing is downloaded without
+   you saying yes.
 3. Don't have EmuDeck or qBittorrent yet? Use **Install EmuDeck / qBittorrent**
    (or `I` in the terminal menu). It downloads from their official GitHub
    releases, checks the checksum, and asks before every step.
-
 ## Everyday use
 
 1. **Get the DAT** for the console (*Get / update DAT*). Disc consoles (PS1,
@@ -83,12 +89,14 @@ install:
 powershell -ExecutionPolicy Bypass -File build\Build-Exe.ps1
 ```
 
+To make all the release files at once (exe, `.bat`, zip, checksums) in `dist\`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build\Make-Release.ps1
+```
+
 The build refuses to run if either script has a syntax error or the rules
 self-test fails.
-
-## Releases and signing
-
-Releases are built by GitHub Actions from this repository (.github/workflows/release.yml) and list a SHA-256 for every file. Code signing is described in [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
 
 ## Checking the rules
 

@@ -9,5 +9,4 @@
 !/build/
 !/docs/
 !/LICENSE
-!/.github/
-!/CODE_SIGNING_POLICY.md
+!/.gitattributes

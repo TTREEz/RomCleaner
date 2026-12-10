@@ -258,6 +258,7 @@ function Save-ConsoleSettings {
 # terminal and "use the Get / update DAT button" in the window. The window
 # (RomCleaner-GUI.ps1) sets $FrontEnd to 'window'.
 $FrontEnd = 'terminal'
+$AppVersion = '1.0.0'   # shown in the title bar and menu header; releases are tagged v<this>
 function Get-Hint {
     param([ValidateSet('getdat', 'igir', 'setup', 'install', 'compress', 'stop')][string]$Name, [switch]$Capital)
     $words = @{
@@ -3990,7 +3991,7 @@ things that are not ROM sets (Steam, ports...).
 function Show-Header {
     Clear-Host
     Write-Host '==================================================' -ForegroundColor Cyan
-    Write-Host '   ROM Cleaner  -  USA games, newest version'       -ForegroundColor Cyan
+    Write-Host "   ROM Cleaner $AppVersion  -  USA games, newest version" -ForegroundColor Cyan
     Write-Host '==================================================' -ForegroundColor Cyan
     Write-Host "   Folder: $Root"
     Write-Host "   EmuDeck roms: $(Get-RomsDir)"
