@@ -138,6 +138,12 @@ exit /b
 .PARAMETER UpdateIgir
   Check GitHub for a newer igir and swap it in (needs internet).
 
+.PARAMETER Install
+  Install EmuDeck and/or qBittorrent if they are missing: downloads the newest
+  installer from the program's official GitHub releases, checks GitHub's
+  SHA-256 for it, runs it, and turns on qBittorrent's Web UI (localhost only)
+  for Get from torrent. Asks before every step.
+
 .PARAMETER GetDat
   Get or update this console's DAT: opens the right DAT-o-MATIC page, waits
   for your download, checks it is the right DAT and files it in _dats\<console>.
@@ -182,6 +188,7 @@ param(
 
     [switch]$Setup,
     [switch]$UpdateIgir,
+    [switch]$Install,
     [switch]$MakePortable,
     [int]$Top,
 
@@ -2489,12 +2496,12 @@ function Invoke-Doctor {
 
     # qBittorrent, for Get from torrent.
     $ini = Join-Path $env:APPDATA 'qBittorrent\qBittorrent.ini'
-    if (-not (Test-Path -LiteralPath $ini)) { Write-Check $false 'qBittorrent' 'not installed (only needed for Get from torrent)' -Warn }
+    if (-not (Test-Path -LiteralPath $ini)) { Write-Check $false 'qBittorrent' 'not installed (only needed for Get from torrent; I on the main menu installs it)' -Warn }
     else {
         $iniText = Get-Content -LiteralPath $ini -Raw
         $webOn = $iniText -match '(?m)^WebUI\\Enabled=true'
         $noAuth = $iniText -match '(?m)^WebUI\\LocalHostAuth=false'
-        if (-not $webOn -or -not $noAuth) { Write-Check $false 'qBittorrent Web UI' $QbitHowTo }
+        if (-not $webOn -or -not $noAuth) { Write-Check $false 'qBittorrent Web UI' "$QbitHowTo (Or press I on the main menu and it does it for you.)" }
         elseif (-not (Get-Process qbittorrent -ErrorAction SilentlyContinue)) { Write-Check $true 'qBittorrent Web UI' 'set up right (qBittorrent is closed now; Get from torrent needs it open)' }
         else {
             try { $null = Connect-Qbit; Write-Check $true 'qBittorrent Web UI' "answering at $($script:Qbit.Base)" }
@@ -2753,6 +2760,9 @@ function Invoke-Setup {
     }
     else {
         Write-Host "No roms folder found in $parent."
+        if (-not (Get-InstalledApp '^EmuDeck')) {
+            Write-Host 'EmuDeck does not seem to be installed on this PC. Cancel here, then press I on the main menu to install it.' -ForegroundColor Yellow
+        }
     }
     if (-not $roms) {
         $typed = (Read-Host 'Type the full path of EmuDeck''s roms folder (or press Enter to cancel)').Trim().Trim('"')
@@ -2830,6 +2840,159 @@ function Invoke-UpdateIgir {
         Write-Host "igir updated to v$latest." -ForegroundColor Green
     }
     finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# =====================================================================
+# Install EmuDeck and qBittorrent from their official GitHub releases
+# =====================================================================
+# An installed program's entry in Windows' "Installed apps" list, or $null.
+function Get-InstalledApp {
+    param([string]$NamePattern)
+    foreach ($key in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+                       'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+                       'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue)) {
+            try { $p = Get-ItemProperty -LiteralPath $item.PSPath -ErrorAction Stop } catch { continue }   # a few entries have odd values
+            if ($p.DisplayName -and $p.DisplayName -match $NamePattern) { return $p }
+        }
+    }
+    return $null
+}
+
+# Download a release file from GitHub, check its published SHA-256, run the installer.
+function Install-GitHubApp {
+    param([string]$Name, [string]$Repo, [string]$AssetLike, [string]$SilentArg)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $rel = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'ROM-Cleaner' }
+    $asset = $rel.assets | Where-Object { $_.name -like $AssetLike -and $_.name -notlike '*lt20*' } | Select-Object -First 1
+    if (-not $asset) { throw "No Windows installer found in $Name $($rel.tag_name) on GitHub ($Repo)." }
+
+    Write-Host "Latest $Name`: $($rel.tag_name)  ($($asset.name), $(Format-Size $asset.size))"
+    $answer = (Read-Host "Download it from github.com/$Repo and install? (Y/n)").Trim()
+    if ($answer -match '^[Nn]') { Write-Host 'Skipped.'; return $false }
+
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("romclean-install-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $file = Join-Path $tmp $asset.name
+        Write-Host 'Downloading (this can take a minute)...'
+        $old = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'   # the progress bar makes big downloads very slow in Windows PowerShell
+        try { Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $file -Headers @{ 'User-Agent' = 'ROM-Cleaner' } }
+        finally { $ProgressPreference = $old }
+
+        if ($asset.digest -match '^sha256:(?<h>[0-9a-fA-F]{64})$') {
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $Matches['h']) { throw "The download does not match GitHub's checksum. Nothing was installed." }
+            Write-Host 'Checksum matches the one GitHub lists.' -ForegroundColor Green
+        }
+        else { Write-Host 'GitHub lists no checksum for this file; skipping that check.' -ForegroundColor Yellow }
+
+        if ($SilentArg) { Write-Host "Installing $Name (Windows may ask for permission)..." }
+        else { Write-Host "Starting the $Name installer. Finish it, then this continues." }
+        $run = @{ FilePath = $file; Wait = $true; PassThru = $true }
+        if ($SilentArg) { $run.ArgumentList = $SilentArg }
+        $proc = Start-Process @run
+        if ($proc.ExitCode -ne 0) { throw "The $Name installer stopped with code $($proc.ExitCode)." }
+    }
+    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    return $true
+}
+
+# qBittorrent's Web UI is how Get from torrent talks to it. Turns it on, with
+# "Bypass authentication for clients on localhost", in qBittorrent.ini.
+function Test-QbitWebUi {
+    $ini = Join-Path $env:APPDATA 'qBittorrent\qBittorrent.ini'
+    if (-not (Test-Path -LiteralPath $ini)) { return $false }
+    $t = [System.IO.File]::ReadAllText($ini)
+    return ($t -match '(?m)^WebUI\\Enabled=true' -and $t -match '(?m)^WebUI\\LocalHostAuth=false')
+}
+
+function Set-QbitWebUi {
+    if (Get-Process qbittorrent -ErrorAction SilentlyContinue) {
+        Write-Host 'qBittorrent is open, and it rewrites its settings when it closes.' -ForegroundColor Yellow
+        Write-Host 'Close it first (right-click its tray icon, then Exit).'
+        Read-Host 'Press Enter once it is closed' | Out-Null
+        if (Get-Process qbittorrent -ErrorAction SilentlyContinue) { throw 'qBittorrent is still open, so its settings were not changed.' }
+    }
+    $dir = Join-Path $env:APPDATA 'qBittorrent'
+    $ini = Join-Path $dir 'qBittorrent.ini'
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+    $text = ''
+    if (Test-Path -LiteralPath $ini) {
+        $text = [System.IO.File]::ReadAllText($ini)
+        $bak = "$ini.before-romcleaner"
+        if (-not (Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $ini -Destination $bak }
+    }
+    $nl = "`r`n"; if ($text -and -not $text.Contains("`r`n")) { $nl = "`n" }
+    $lines = New-Object 'System.Collections.Generic.List[string]'
+    if ($text) { foreach ($l in ($text -split "`r?`n")) { $lines.Add($l) } }
+
+    $start = $lines.IndexOf('[Preferences]')
+    if ($start -lt 0) {
+        if ($lines.Count -gt 0 -and $lines[$lines.Count - 1] -ne '') { $lines.Add('') }
+        $lines.Add('[Preferences]')
+        $start = $lines.Count - 1
+    }
+    foreach ($kv in @(@('WebUI\Enabled', 'true'), @('WebUI\LocalHostAuth', 'false'))) {
+        $end = $start + 1
+        while ($end -lt $lines.Count -and -not $lines[$end].StartsWith('[')) { $end++ }
+        $at = -1
+        for ($i = $start + 1; $i -lt $end; $i++) { if ($lines[$i].StartsWith("$($kv[0])=")) { $at = $i; break } }
+        if ($at -ge 0) { $lines[$at] = "$($kv[0])=$($kv[1])" } else { $lines.Insert($start + 1, "$($kv[0])=$($kv[1])") }
+    }
+    [System.IO.File]::WriteAllText($ini, ($lines -join $nl), (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host 'qBittorrent Web UI is on (localhost only, no password needed from this PC).' -ForegroundColor Green
+}
+
+function Invoke-InstallTools {
+    Write-Host 'Install EmuDeck and qBittorrent (each from its official GitHub releases)'
+    Write-Host ''
+
+    # ---- EmuDeck
+    $emu = Get-InstalledApp '^EmuDeck'
+    $roms = Get-RomsDir
+    if ($emu) { Write-Host "EmuDeck:      installed ($($emu.DisplayName))" -ForegroundColor Green }
+    else {
+        Write-Host 'EmuDeck:      not found on this PC'
+        $ask = 'Install EmuDeck now? (Y/n)'; $wantDefault = $true
+        if (Test-Path -LiteralPath $roms) {
+            Write-Host "              (but there is a roms folder at $roms, so you may already have it)"
+            $ask = 'Install EmuDeck anyway? (y/N)'; $wantDefault = $false
+        }
+        $a = (Read-Host $ask).Trim()
+        $want = $wantDefault; if ($a) { $want = ($a -match '^[Yy]') }
+        if ($want) {
+            if (Install-GitHubApp -Name 'EmuDeck' -Repo 'EmuDeck/emudeck-electron' -AssetLike 'EmuDeck-Setup-*.exe' -SilentArg $null) {
+                Write-Host ''
+                Write-Host 'Next: open EmuDeck and go through its own setup (pick where Emulation lives).' -ForegroundColor Cyan
+                Write-Host 'Then put this RomCleaner folder inside that Emulation folder, next to "roms",'
+                Write-Host 'and press S on the main menu so ROM Cleaner finds it.'
+            }
+        }
+    }
+
+    # ---- qBittorrent
+    Write-Host ''
+    $qb = Get-InstalledApp '^qBittorrent'
+    if ($qb) { Write-Host "qBittorrent:  installed ($($qb.DisplayName))" -ForegroundColor Green }
+    else {
+        Write-Host 'qBittorrent:  not found on this PC (only needed for Get from torrent)'
+        $a = (Read-Host 'Install qBittorrent now? (y/N)').Trim()
+        if ($a -match '^[Yy]') {
+            if (Install-GitHubApp -Name 'qBittorrent' -Repo 'qbittorrent/qBittorrent' -AssetLike 'qbittorrent_*_x64_setup.exe' -SilentArg '/S') {
+                $qb = Get-InstalledApp '^qBittorrent'
+                if ($qb) { Write-Host "qBittorrent installed ($($qb.DisplayName))." -ForegroundColor Green }
+                else { Write-Host 'The installer finished, but qBittorrent does not show up yet. Check the Health check (H).' -ForegroundColor Yellow }
+            }
+        }
+    }
+    if ($qb) {
+        if (Test-QbitWebUi) { Write-Host 'qBittorrent Web UI: already on' -ForegroundColor Green }
+        else {
+            Write-Host 'qBittorrent Web UI: off. Get from torrent needs it on (localhost only).'
+            $a = (Read-Host 'Turn it on for you? (Y/n)').Trim()
+            if ($a -notmatch '^[Nn]') { Set-QbitWebUi }
+        }
+    }
 }
 
 function Request-ClearLeftovers {
@@ -3634,80 +3797,123 @@ function Invoke-MakePortable {
     $zip = Join-Path $Root 'RomCleaner-portable.zip'
 
     $readme = @'
-ROM Cleaner
-===========
-Turns a raw ROM download into a clean set: USA (and World) games only, newest
-version of each game, no betas, demos, prototypes or other junk. Then puts it
-straight into EmuDeck. Windows only.
+# ROM Cleaner
 
-WHAT'S IN HERE
-  Clean-Roms.bat   the whole program - double-click it
-  igir.exe         the tool that does the actual matching (from igir.io)
+Turns a raw ROM download into a clean set: **USA (and World) games only**, the
+newest version of each game, no betas, demos, prototypes or other junk. Then
+puts it straight into EmuDeck. Windows only.
 
-SETUP (once per device)
-  1. Put this RomCleaner folder inside your EmuDeck "Emulation" folder,
-     next to the "roms" folder, for example:
-        Emulation\roms
-        Emulation\RomCleaner   <- this folder
-  2. Double-click Clean-Roms.bat. The first time, it finds the roms folder,
-     asks you to confirm, and makes one empty folder here for each console
-     (same names as in roms, e.g. gba, snes, psx).
-  If you later move things or the drive letter changes, setup runs again
-  by itself.
+## What's in here
 
-EVERYDAY USE
-  1. Open Clean-Roms.bat and press G to get the console's DAT (the list of
-     every known game). Disc consoles (PS1, PS2, GameCube...) download by
-     themselves; cartridge consoles open a No-Intro page where you click
-     Prepare (or Request), then Download!! - the rest is automatic.
-  2. Press C and pick the console (the list shows how many files are in
-     the raw download, the clean set and EmuDeck, and whether the BIOS the
-     console needs is in Emulation\bios). Its menu shows "Games:" - the range you chose last
-     time (regions, unlicensed, aftermarket, top N most popular). You set it
-     on the settings screen of any action below; it is saved per console, so
-     every action uses the same games without retyping.
-       1) Get from torrent  for when the console's .torrent is in
-                            Emulation\roms\<console>: ticks only those games
-                            in qBittorrent (skipping ones you have), starts
-                            the download into RomCleaner\<console> and waits
-                            until they arrive (Esc stops waiting); then takes
-                            the torrent off qBittorrent's list (files kept). Needs
-                            qBittorrent's Web UI: Tools > Options > Web UI,
-                            tick it and "Bypass authentication for clients
-                            on localhost".
-                            (Or put a raw download in RomCleaner\<console> yourself.)
-       2) Preview           how many games and how much space. Changes nothing.
-       3) Clean             makes the clean set in _clean. Choose copy, move or
-                            link on its settings screen (disc consoles default
-                            to move + unzip). Link saves space but skips games
-                            whose download name differs from the official name.
-       4) Compress          disc games only: shrinks them to CHD (PS1, PS2,
-                            Saturn...), RVZ (GameCube, Wii) or CSO (PSP), with
-                            EmuDeck's own tools. Multi-disc games also get a
-                            .m3u playlist so the emulator can swap discs.
-       5) Send to EmuDeck   moves the clean set into Emulation\roms\<console>
-       6) Clear leftovers   deletes the raw download and duplicates for good
-       7) Check EmuDeck     report on EmuDeck's folder: download folders, the
-                            same game twice, versions, names not in the DAT
-  Everything that changes or deletes files asks "Are you sure? (y/N)" first,
-  and a clean warns you if it may not fit on the drive.
+| File | What it is |
+| --- | --- |
+| `Clean-Roms.bat` | The whole program. Double-click it. |
+| `igir.exe` | The tool that does the actual matching (from [igir.io](https://igir.io)). |
 
-OTHER MENU OPTIONS
-  C) Consoles         the consoles that are ready (have a DAT)
-  S) Setup            run setup again
-  U) Update igir      get the newest igir from the internet
-  P) Make portable zip  rebuild RomCleaner-portable.zip from this copy
-  D) Troubleshooting  consoles that are not ready yet, and why
-  H) Health check     igir, compression tools, qBittorrent, space, DAT ages
-  In the C list, A runs one action (Preview, Clean, Compress, Send, Check)
-  on several consoles, each with its own saved choices.
+## Setup (once per device)
 
-AFTER CLEANING
-  For disc games, 4) Compress shrinks them (or run EmuDeck's Compression Tool).
+1. **Get EmuDeck and qBittorrent** (skip this if you already have them).
+   Double-click `Clean-Roms.bat` from wherever you unzipped it and press **I**
+   (see [Installing EmuDeck and qBittorrent](#installing-emudeck-and-qbittorrent)).
+   Then open EmuDeck and go through its own first-run setup, which creates your
+   `Emulation` folder.
+2. **Put this `RomCleaner` folder inside your EmuDeck `Emulation` folder**, next
+   to the `roms` folder:
 
-NOT COVERED
-  Arcade (MAME, FBNeo, Neo Geo...), old home computers (ZX Spectrum...),
-  and things that are not ROM sets (Steam, ports...).
+   ```text
+   Emulation\roms
+   Emulation\RomCleaner   <- this folder
+   ```
+
+3. **Double-click `Clean-Roms.bat`.** The first time, it finds the roms folder,
+   asks you to confirm, and makes one empty folder here for each console (same
+   names as in `roms`, e.g. `gba`, `snes`, `psx`).
+
+If you later move things or the drive letter changes, setup runs again by
+itself.
+
+### Installing EmuDeck and qBittorrent
+
+Press **I** on the main menu. For each program it checks whether it is already
+on this PC and, if not, offers to install it:
+
+- **EmuDeck** - the newest `EmuDeck-Setup` from
+  [EmuDeck's GitHub releases](https://github.com/EmuDeck/emudeck-electron/releases).
+  Its installer opens so you can finish it; then continue with EmuDeck's own
+  first-run setup.
+- **qBittorrent** - the newest 64-bit installer from
+  [qBittorrent's GitHub releases](https://github.com/qbittorrent/qBittorrent/releases).
+  It installs quietly (Windows may ask for permission). You only need it for
+  *Get from torrent*.
+- **qBittorrent's Web UI** - if it is installed but the Web UI is off, it offers
+  to turn it on for you (see [below](#qbittorrent-setup-for-get-from-torrent)).
+
+It asks before every download. Each file is checked against the SHA-256
+checksum GitHub lists for it, and nothing is installed if they differ. The
+**H** health check tells you if either program is missing.
+
+## Everyday use
+
+1. Open `Clean-Roms.bat` and press **G** to get the console's DAT (the list of
+   every known game). Disc consoles (PS1, PS2, GameCube...) download by
+   themselves; cartridge consoles open a No-Intro page where you click
+   **Prepare** (or **Request**), then **Download!!** - the rest is automatic.
+2. Press **C** and pick the console. The list shows how many files are in the
+   raw download, the clean set and EmuDeck, and whether the BIOS the console
+   needs is in `Emulation\bios`.
+
+The console's menu shows **Games:** - the range you chose last time (regions,
+unlicensed, aftermarket, top N most popular). You set it on the settings
+screen of any action below. It is saved per console, so every action uses the
+same games without retyping.
+
+### Actions
+
+| # | Action | What it does |
+| --- | --- | --- |
+| 1 | **Get from torrent** | For when the console's `.torrent` is in `Emulation\roms\<console>`. Ticks only the wanted games in qBittorrent (skipping ones you have), starts the download into `RomCleaner\<console>` and waits until they arrive (**Esc** stops waiting). Then takes the torrent off qBittorrent's list (files kept). You can also put a raw download in `RomCleaner\<console>` yourself. |
+| 2 | **Preview** | How many games and how much space. Changes nothing. |
+| 3 | **Clean** | Makes the clean set in `_clean`. Choose copy, move or link on its settings screen (disc consoles default to move + unzip). Link saves space but skips games whose download name differs from the official name. |
+| 4 | **Compress** | Disc games only: shrinks them to CHD (PS1, PS2, Saturn...), RVZ (GameCube, Wii) or CSO (PSP) with EmuDeck's own tools. Multi-disc games also get an `.m3u` playlist so the emulator can swap discs. |
+| 5 | **Send to EmuDeck** | Moves the clean set into `Emulation\roms\<console>`. |
+| 6 | **Clear leftovers** | Deletes the raw download and duplicates for good. |
+| 7 | **Check EmuDeck** | Report on EmuDeck's folder: download folders, the same game twice, versions, names not in the DAT. |
+
+> Everything that changes or deletes files asks **Are you sure? (y/N)** first,
+> and a clean warns you if it may not fit on the drive.
+
+### qBittorrent setup (for *Get from torrent*)
+
+Press **I** on the main menu and it turns the Web UI on for you. If
+qBittorrent is open, it asks you to close it first (qBittorrent rewrites its
+settings when it exits). Your old settings are kept next to the new ones as
+`qBittorrent.ini.before-romcleaner`. The Web UI only answers on this PC, with no
+password needed from it.
+
+Or do it by hand: **Tools > Options > Web UI**, tick it and tick
+**Bypass authentication for clients on localhost**.
+
+## Other menu options
+
+| Key | Option | What it does |
+| --- | --- | --- |
+| **C** | Consoles | The consoles that are ready (have a DAT). Press **A** in this list to run one action (Preview, Clean, Compress, Send, Check) on several consoles, each with its own saved choices. |
+| **S** | Setup | Run setup again. |
+| **I** | Install EmuDeck / qBittorrent | Downloads and installs whichever you don't have from GitHub, and turns on qBittorrent's Web UI. Asks before each step. |
+| **U** | Update igir | Get the newest igir from the internet. |
+| **P** | Make portable zip | Rebuild `RomCleaner-portable.zip` from this copy. |
+| **D** | Troubleshooting | Consoles that are not ready yet, and why. |
+| **H** | Health check | igir, compression tools, qBittorrent and its Web UI, space, DAT ages. |
+
+## After cleaning
+
+For disc games, **4) Compress** shrinks them (or run EmuDeck's Compression
+Tool).
+
+## Not covered
+
+Arcade (MAME, FBNeo, Neo Geo...), old home computers (ZX Spectrum...), and
+things that are not ROM sets (Steam, ports...).
 '@
 
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ("romclean-pack-" + [guid]::NewGuid().ToString('N'))
@@ -3716,13 +3922,13 @@ NOT COVERED
     try {
         Copy-Item -LiteralPath $self -Destination (Join-Path $pack 'Clean-Roms.bat')
         Copy-Item -LiteralPath $igirExe -Destination $pack
-        [System.IO.File]::WriteAllText((Join-Path $pack 'README.txt'), ($readme -replace "\r?\n", "\r\n"))
+        [System.IO.File]::WriteAllText((Join-Path $pack 'README.md'), ($readme -replace "\r?\n", "`r`n"))
         Compress-Archive -LiteralPath $pack -DestinationPath $zip -Force
     }
     finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 
     Write-Host "Made $zip  ($(Format-Size (Get-Item -LiteralPath $zip).Length))" -ForegroundColor Green
-    Write-Host 'Inside: RomCleaner\Clean-Roms.bat, igir.exe, README.txt (nothing from this PC).'
+    Write-Host 'Inside: RomCleaner\Clean-Roms.bat, igir.exe, README.md (nothing from this PC).'
     Write-Host 'Unzip it into another device''s EmuDeck Emulation folder and double-click Clean-Roms.bat.'
 }
 
@@ -3926,6 +4132,7 @@ function Start-Menu {
         Write-Host '  D) Consoles that are not ready (troubleshooting)'
         Write-Host '  H) Health check (igir, tools, qBittorrent, free space, DAT ages)'
         Write-Host '  S) Setup (EmuDeck roms folder, console folders)'
+        Write-Host '  I) Install EmuDeck / qBittorrent (if you do not have them yet)'
         Write-Host '  U) Update igir'
         Write-Host '  P) Make portable zip (copy this program to another device)'
         Write-Host '  Q) Quit'
@@ -3933,10 +4140,11 @@ function Start-Menu {
         $pick = (Read-Host 'Pick a letter').Trim()
         if ($pick -match '^[Qq]$') { return }
 
-        if ($pick -match '^[SsUuPpHh]$') {
+        if ($pick -match '^[SsUuPpHhIi]$') {
             Show-Header
             try {
                 if ($pick -match '^[Ss]$') { Invoke-Setup }
+                elseif ($pick -match '^[Ii]$') { Invoke-InstallTools }
                 elseif ($pick -match '^[Hh]$') { Invoke-Doctor }
                 elseif ($pick -match '^[Uu]$') { Invoke-UpdateIgir }
                 else { Invoke-MakePortable }
@@ -4085,6 +4293,9 @@ elseif ($Setup) {
 }
 elseif ($UpdateIgir) {
     Invoke-UpdateIgir
+}
+elseif ($Install) {
+    Invoke-InstallTools
 }
 elseif ($GetDat -eq 'all') {
     Invoke-GetDats -All
