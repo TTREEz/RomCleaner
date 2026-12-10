@@ -2845,6 +2845,11 @@ function Invoke-UpdateIgir {
     try {
         $zip = Join-Path $tmp $asset.name
         Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip -Headers @{ 'User-Agent' = 'ROM-Cleaner' }
+        # GitHub lists a SHA-256 for each release file: refuse a download that does not match.
+        if ($asset.digest -match '^sha256:(?<h>[0-9a-fA-F]{64})$') {
+            if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $Matches['h']) { throw "The download does not match GitHub's checksum. Nothing was changed." }
+            Write-Host 'Checksum matches the one GitHub lists.' -ForegroundColor Green
+        }
         Expand-Archive -LiteralPath $zip -DestinationPath $tmp
         $new = Get-ChildItem -LiteralPath $tmp -Recurse -Filter 'igir.exe' | Select-Object -First 1
         if (-not $new) { throw 'The download did not contain igir.exe.' }
@@ -3834,7 +3839,8 @@ puts it straight into EmuDeck. Windows only.
 
 | File | What it is |
 | --- | --- |
-| `Clean-Roms.bat` | The whole program. Double-click it. |
+| `Clean-Roms.bat` | The whole program, in a terminal window. Double-click it. |
+| `RomCleaner.bat` | The same program in a window with buttons (needs `RomCleaner-GUI.ps1` next to it), if it is in the zip. |
 | `igir.exe` | The tool that does the actual matching (from [igir.io](https://igir.io)). |
 
 ## Setup (once per device)

@@ -12,13 +12,17 @@
     powershell -STA -ExecutionPolicy Bypass -File RomCleaner-GUI.ps1
   -Shot <file.png>   draw the window to a picture and exit (for testing)
   -Select <console>  open on this console
-  -AutoRun <action>  with -Shot: run an action first (preview, check, clear...)
+  -Core <path>       Clean-Roms.bat to load (default: the one next to this file)
+  -AutoRun <a,b,..>  with -Shot: run these actions first, one after another (preview, clean, send, ...)
+  -AutoAnswer <y|n>  with -Shot: answer every question with this instead of asking (tests only)
 #>
 param(
     [string]$Root = $PSScriptRoot,
     [string]$Shot,
     [string]$Select,
-    [string]$AutoRun
+    [string]$AutoRun,
+    [string]$AutoAnswer,
+    [string]$Core            # path of Clean-Roms.bat (default: next to this file)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,9 +31,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 trap { [System.Windows.MessageBox]::Show("ROM Cleaner could not start:`n`n$($_.Exception.Message)`n$($_.InvocationInfo.PositionMessage)", 'ROM Cleaner') | Out-Null; break }
 if (-not $Root) { $Root = (Get-Location).Path }
 
-$corePath = Join-Path $Root 'Clean-Roms.bat'
+$corePath = $Core
+if (-not $corePath) { $corePath = Join-Path $Root 'Clean-Roms.bat' }
 if (-not (Test-Path -LiteralPath $corePath)) {
-    [System.Windows.MessageBox]::Show("Clean-Roms.bat must be in the same folder as this program ($Root).", 'ROM Cleaner') | Out-Null
+    [System.Windows.MessageBox]::Show("Clean-Roms.bat was not found ($corePath).", 'ROM Cleaner') | Out-Null
     return
 }
 $coreText = [System.IO.File]::ReadAllText($corePath)
@@ -508,6 +513,7 @@ function Show-Dialog {
 # What the program asked with Read-Host -> what to answer.
 function Get-Answer {
     param([string]$Prompt)
+    if ($Shot -and $AutoAnswer) { Add-Log "  [test] $Prompt -> $AutoAnswer" 'DarkMagenta'; return $AutoAnswer }
     $ui.InDialog = $true
     try {
         $yn = [regex]::Match($Prompt, '\s*\((?<d>[Yy]/[Nn])\)\s*:?\s*$')
@@ -669,34 +675,71 @@ function Stop-GuiAction {
 # =====================================================================
 # Console list and the selected console's view
 # =====================================================================
-function Get-UiRows {
-    $datsRoot = Join-Path $Root '_dats'
-    $rows = @()
-    if (-not (Test-Path -LiteralPath $datsRoot)) { return $rows }
-    $roms = Get-RomsDir
-    foreach ($d in (Get-ChildItem -LiteralPath $datsRoot -Directory | Sort-Object Name)) {
-        if (-not (Test-DatReady $d.Name)) { continue }
-        $c = $d.Name
-        $emu = 0
-        $emuDir = Join-Path $roms $c
-        if (Test-Path -LiteralPath $emuDir) {
-            try { $emu = @([System.IO.Directory]::EnumerateFiles($emuDir, '*', 'AllDirectories') | Where-Object { $_ -notmatch '\.(torrent|txt)$' }).Count } catch { }
-        }
-        $rows += [pscustomobject]@{
-            Name = $c
-            Raw  = (Get-FileCount (Join-Path $Root $c))
-            Clean = (Get-FileCount (Join-Path (Join-Path $Root '_clean') $c))
-            Emu  = $emu
-            Bios = (Get-BiosSummary $c)
-        }
+# Counting files (a raw download can be thousands) and checking BIOS files takes a
+# while, so it runs on a background thread and the list fills in when it is done.
+$rowsScript = @'
+param($CoreText, $Root)
+. ([scriptblock]::Create($CoreText)) -Root $Root -Library
+$datsRoot = Join-Path $Root '_dats'
+if (-not (Test-Path -LiteralPath $datsRoot)) { return }
+$roms = Get-RomsDir
+foreach ($d in (Get-ChildItem -LiteralPath $datsRoot -Directory | Sort-Object Name)) {
+    if (-not (Test-DatReady $d.Name)) { continue }
+    $c = $d.Name
+    $emu = 0
+    $emuDir = Join-Path $roms $c
+    if (Test-Path -LiteralPath $emuDir) {
+        try { $emu = @([System.IO.Directory]::EnumerateFiles($emuDir, '*', 'AllDirectories') | Where-Object { $_ -notmatch '\.(torrent|txt)$' }).Count } catch { }
     }
-    return $rows
+    [pscustomobject]@{
+        Name    = $c
+        Raw     = (Get-FileCount (Join-Path $Root $c))
+        Clean   = (Get-FileCount (Join-Path (Join-Path $Root '_clean') $c))
+        Emu     = $emu
+        Bios    = (Get-BiosSummary $c)
+        Torrent = (Find-ConsoleTorrent $c -Quiet)
+    }
+}
+'@
+
+function Request-Refresh {
+    if ($ui.RowsPs) { $ui.RefreshAgain = $true; return }
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.ApartmentState = 'MTA'
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($rowsScript).AddParameters(@{ CoreText = $coreText; Root = $Root })
+    $ui.RowsPs = $ps
+    $ui.RowsHandle = $ps.BeginInvoke()
+}
+
+# Called from the timer: when the background count is finished, show it.
+function Complete-Refresh {
+    if (-not $ui.RowsPs -or -not $ui.RowsHandle.IsCompleted) { return }
+    $rows = @()
+    try { $rows = @($ui.RowsPs.EndInvoke($ui.RowsHandle)) } catch { Add-Log "Could not read the console list: $($_.Exception.Message)" 'Red' }
+    try { $ui.RowsPs.Runspace.Close(); $ui.RowsPs.Dispose() } catch { }
+    $ui.RowsPs = $null; $ui.RowsHandle = $null
+    $ui.Rows = $rows
+    Update-ConsoleList
+    if ($ui.PendingSelect) {
+        foreach ($i in $ctl.ConsoleList.Items) { if ($i.Tag -eq $ui.PendingSelect) { $i.IsSelected = $true } }
+        $ui.PendingSelect = $null
+    }
+    Update-ConsoleView
+    if ($ui.AutoPending) {
+        $ui.AutoQueue = [System.Collections.Queue]::new(@($ui.AutoPending -split ','))
+        $ui.AutoPending = $null
+        Start-GuiAction ([string]$ui.AutoQueue.Dequeue())
+    }
+    $ctl.StatusText.Text = $(if ($ui.Busy) { $ctl.StatusText.Text } else { 'Ready' })
+    if ($ui.RefreshAgain) { $ui.RefreshAgain = $false; Request-Refresh }
 }
 
 function New-Brush { param([string]$Hex) $b = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($Hex)); $b.Freeze(); return $b }
 
 function Update-ConsoleList {
-    $ui.Rows = @(Get-UiRows)
     $list = $ctl.ConsoleList
     $keep = $ui.Current
     $ui.Loading = $true
@@ -750,7 +793,8 @@ function Update-ActionButtons {
     $ctl.ActCompress.IsEnabled = [bool]$kind
     if ($kind) { $ctl.ActCompress.Content = "4  Compress to .$($kind.ToUpper())" } else { $ctl.ActCompress.Content = '4  Compress' }
     $ctl.ActCompress.ToolTip = $(if ($kind) { "Shrinks the disc games to .$kind with EmuDeck's own tools. Asks first." } else { 'Only disc games get compressed.' })
-    $torrent = Find-ConsoleTorrent $c -Quiet
+    $row = $ui.Rows | Where-Object { $_.Name -eq $c } | Select-Object -First 1
+    $torrent = $(if ($row) { $row.Torrent } else { $null })
     $ctl.ActTorrent.IsEnabled = [bool]$torrent
     if (-not $torrent) { $ctl.ActTorrent.ToolTip = "No .torrent for $c in $(Join-Path (Get-RomsDir) $c). Put it there to use this, or place a raw download in the $c folder yourself." }
 }
@@ -761,15 +805,13 @@ function Update-ConsoleView {
     if (-not $c) { $ctl.ConsoleTitle.Text = 'Pick a console'; Update-ActionButtons; return }
     $ctl.ConsoleTitle.Text = $c.ToUpper()
     $row = $ui.Rows | Where-Object { $_.Name -eq $c } | Select-Object -First 1
-    $roms = Get-RomsDir
-    $torrent = Find-ConsoleTorrent $c -Quiet
-    $raw = Get-FileCount (Join-Path $Root $c)
-    $clean = Get-FileCount (Join-Path (Join-Path $Root '_clean') $c)
-    Add-Chip "raw download: $raw files" $(if ($raw -gt 0) { 'info' } else { 'muted' })
-    Add-Chip "clean set: $clean files" $(if ($clean -gt 0) { 'info' } else { 'muted' })
-    if ($row) { Add-Chip "EmuDeck: $($row.Emu) files" $(if ($row.Emu -gt 0) { 'good' } else { 'muted' }) }
+    if (-not $row) { Update-ActionButtons; return }   # the counts are still being read
+    $torrent = $row.Torrent
+    Add-Chip "raw download: $($row.Raw) files" $(if ($row.Raw -gt 0) { 'info' } else { 'muted' })
+    Add-Chip "clean set: $($row.Clean) files" $(if ($row.Clean -gt 0) { 'info' } else { 'muted' })
+    Add-Chip "EmuDeck: $($row.Emu) files" $(if ($row.Emu -gt 0) { 'good' } else { 'muted' })
     if ($torrent) { Add-Chip ('torrent: ' + (Split-Path $torrent -Leaf)) 'info' } else { Add-Chip 'no torrent' 'muted' }
-    $bios = Get-BiosSummary $c
+    $bios = $row.Bios
     if ($bios -eq 'MISSING') { Add-Chip 'BIOS missing' 'warn' }
     elseif ($bios -eq 'check') { Add-Chip 'BIOS: check' 'warn' }
     elseif ($bios -like 'ok*') { Add-Chip 'BIOS ok' 'good' }
@@ -890,6 +932,7 @@ $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(50)
 $timer.Add_Tick({
     if ($ui.InDialog) { return }
+    Complete-Refresh
     $item = $null
     $n = 0
     $touched = $false
@@ -909,10 +952,10 @@ $timer.Add_Tick({
                 $ui.Ps = $null; $ui.Worker = $null
                 $stopped = $sync.Cancel
                 Set-UiBusy $false $(if ($stopped) { 'Stopped' } else { 'Done' })
-                Update-ConsoleList
-                Update-ConsoleView
+                Request-Refresh
                 if ($ui.Current -and -not $ui.Busy) { Set-UiSettings (Get-ConsoleSettings $ui.Current) }
                 $touched = $true
+                if ($ui.AutoQueue -and $ui.AutoQueue.Count -gt 0) { Start-GuiAction ([string]$ui.AutoQueue.Dequeue()) }
             }
         }
     }
@@ -930,13 +973,10 @@ $window.Add_Closing({
 
 # ---- first look
 $script:logOpen = $false
-Update-ConsoleList
-$ctl.StatusText.Text = 'Ready'
+$ui.PendingSelect = $Select
+$ctl.StatusText.Text = 'Reading your consoles ...'
 Update-ActionButtons
-if ($Select) {
-    foreach ($i in $ctl.ConsoleList.Items) { if ($i.Tag -eq $Select) { $i.IsSelected = $true } }
-}
-elseif ($ctl.ConsoleList.Items.Count -gt 0 -and -not $Shot) { }
+Request-Refresh
 
 $window.Add_ContentRendered({
     if ($script:started) { return }
@@ -944,8 +984,18 @@ $window.Add_ContentRendered({
     # First run (or the roms folder moved): run Setup right away.
     $saved = Get-Settings
     $stale = $saved -and $saved.RomsDir -and -not (Test-Path -LiteralPath $saved.RomsDir)
-    if ($Shot) { if ($AutoRun) { Start-GuiAction $AutoRun }; return }
+    if ($Shot) {
+        $ui.AutoPending = $AutoRun   # starts once the console list has loaded
+        return
+    }
+    $needIgir = -not (Test-Path -LiteralPath (Join-Path $Root 'igir.exe')) -and -not (Get-Command igir -ErrorAction SilentlyContinue)
+    if ($needIgir -and ($saved -and -not $stale)) {
+        Add-Log 'igir (the tool that does the matching) is not in this folder yet.' 'Cyan'
+        Start-GuiAction 'updateigir'
+        return
+    }
     if (-not $saved -or $stale) {
+        if ($needIgir) { $ui.AutoQueue = [System.Collections.Queue]::new(@('updateigir')) }
         if ($stale) { Add-Log "The saved EmuDeck roms folder is not there any more ($($saved.RomsDir)). Running setup again." 'Yellow' }
         else { Add-Log "First run: let's connect this folder to EmuDeck." 'Cyan' }
         Start-GuiAction 'setup'
@@ -968,11 +1018,11 @@ if ($Shot) {
             $bmp.Render($d)
             $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
             $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bmp))
-            $fs = [System.IO.File]::Create($Shot + '.dialog.png'); $enc.Save($fs); $fs.Close()
+            $fs = [System.IO.File]::Create($Shot + '.dialog' + ($ui.DlgN = 1 + [int]$ui.DlgN) + '.png'); $enc.Save($fs); $fs.Close()
             $d.Close()
             return
         }
-        if ($ui.Busy -and $shotWaited -lt 180) { return }
+        if (($ui.Busy -or $ui.RowsPs -or $ui.AutoPending -or $ui.RefreshAgain) -and $shotWaited -lt 180) { return }
         $shotTimer.Stop()
         $tr = New-Object System.Windows.Documents.TextRange $window.FindName('Log').Document.ContentStart, $window.FindName('Log').Document.ContentEnd
         [System.IO.File]::WriteAllText($Shot + '.log.txt', $tr.Text)
