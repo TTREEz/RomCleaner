@@ -195,6 +195,7 @@ param(
     [switch]$UpdateIgir,
     [switch]$Install,
     [switch]$SelfTest,
+    [switch]$Library,     # load the functions only, run nothing (the GUI uses this)
     [switch]$MakePortable,
     [int]$Top,
 
@@ -1440,6 +1441,12 @@ function Clear-KeyBuffer {
     try { while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) } } catch { }
 }
 
+# True when Esc was pressed (the "stop waiting" key). No real console (input
+# redirected): never. The GUI replaces this with its Stop button.
+function Test-EscapePressed {
+    try { return ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Escape') } catch { return $false }
+}
+
 # Waits for a download that $Accept says yes to. Looks at the last hour of
 # Downloads first (in case you already downloaded it); only then opens the page.
 # $Accept gets the file and returns $true once it has dealt with it.
@@ -1466,13 +1473,11 @@ function Wait-ForDownload {
             $opened = $true
         }
 
-        try {
-            if ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Escape') {
-                Clear-KeyBuffer
-                Write-Host 'Stopped waiting. Nothing was changed.'
-                return $false
-            }
-        } catch { }   # no real console (input redirected): just rely on the time limit
+        if (Test-EscapePressed) {
+            Clear-KeyBuffer
+            Write-Host 'Stopped waiting. Nothing was changed.'
+            return $false
+        }
 
         $new = @(Get-ChildItem -LiteralPath $downloads -File -ErrorAction SilentlyContinue |
             Where-Object { $_.Extension -notin '.crdownload', '.part', '.partial', '.tmp', '.download' -and $_.LastWriteTime -ge $since -and -not $seen.ContainsKey($_.FullName) })
@@ -3574,14 +3579,12 @@ function Wait-ForTorrent {
     $width = 78
     try { $width = [math]::Max(40, [Console]::WindowWidth - 2) } catch { }
     while ($true) {
-        try {
-            if ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Escape') {
-                Clear-KeyBuffer
-                Write-Host ''
-                Write-Host 'Stopped waiting. The download carries on in qBittorrent; run Preview once it is done.'
-                return $false
-            }
-        } catch { }   # no real console (input redirected): just keep waiting
+        if (Test-EscapePressed) {
+            Clear-KeyBuffer
+            Write-Host ''
+            Write-Host 'Stopped waiting. The download carries on in qBittorrent; run Preview once it is done.'
+            return $false
+        }
         try {
             $files = Get-QbitList "/api/v2/torrents/files?hash=$($Job.Hash)"
             $info = (Get-QbitList "/api/v2/torrents/info?hashes=$($Job.Hash)")[0]
@@ -3945,6 +3948,10 @@ things that are not ROM sets (Steam, ports...).
     New-Item -ItemType Directory -Path $pack | Out-Null
     try {
         Copy-Item -LiteralPath $self -Destination (Join-Path $pack 'Clean-Roms.bat')
+        foreach ($extra in 'RomCleaner-GUI.ps1', 'RomCleaner.bat') {
+            $src = Join-Path $Root $extra
+            if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $pack }
+        }
         Copy-Item -LiteralPath $igirExe -Destination $pack
         [System.IO.File]::WriteAllText((Join-Path $pack 'README.md'), ($readme -replace "\r?\n", "`r`n"))
         Compress-Archive -LiteralPath $pack -DestinationPath $zip -Force
@@ -3952,7 +3959,7 @@ things that are not ROM sets (Steam, ports...).
     finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 
     Write-Host "Made $zip  ($(Format-Size (Get-Item -LiteralPath $zip).Length))" -ForegroundColor Green
-    Write-Host 'Inside: RomCleaner\Clean-Roms.bat, igir.exe, README.md (nothing from this PC).'
+    Write-Host 'Inside: RomCleaner\Clean-Roms.bat, igir.exe, README.md, and the window version (RomCleaner.bat) if it is here (nothing from this PC).'
     Write-Host 'Unzip it into another device''s EmuDeck Emulation folder and double-click Clean-Roms.bat.'
 }
 
@@ -4470,7 +4477,10 @@ function Invoke-SelfTest {
 # =====================================================================
 # Go
 # =====================================================================
-if ($SelfTest) {
+if ($Library) {
+    # functions are loaded; nothing else to do
+}
+elseif ($SelfTest) {
     $null = Invoke-SelfTest
 }
 elseif ($MakePortable) {
